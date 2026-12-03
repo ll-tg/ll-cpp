@@ -1,0 +1,11 @@
+# Security and deployment
+
+Keep bot tokens, webhook secrets, private keys, and CA files outside source control. `TELEGRAM_BOT_TOKEN` overrides the TOML token. Webhook requests require the configured secret header, valid content length, a valid Telegram update object, and available queue capacity. Health and readiness are separate endpoints; metrics are exposed at the configured metrics path.
+
+Enable TLS with `tls = true`, `cert`, and `key`. Enable mutual TLS with `mtls = true` and `ca`; `verify_client = true` requires client verification without requiring a client certificate when mTLS is false. TLS is restricted to TLS 1.2 or newer.
+
+Set `upload_root` for local multipart media. The runtime rejects absolute paths, `..` traversal, symlink escapes, missing or non-regular files, and files over 16 MiB. Queue spool and dead-letter paths should be on a filesystem writable only by the bot account. Queue frames are fsynced and replayed; exhausted retries go to the dead-letter file.
+
+The bundled listener is a deterministic single-process POSIX listener. Put it behind a production reverse proxy or system service when internet-facing. The C++ port does not execute lazygram Go/Rust/Lua language blocks or provision their dependencies.
+
+Applications may install `Runtime::set_middleware` to transform or reject an update before handler dispatch, and `Runtime::set_audit_hook` to receive `rejected`, `processed`, `retry`, and `dead-letter` events. Middleware exceptions fail closed. A separate `Runtime::set_policy_hook` returns a native `PolicyDecision` (`allow`, `bucket`, `cost`) at enqueue admission; a denial, invalid cost, unknown bucket, or thrown hook rejects the update and emits `rejected`. Configure each named local token bucket with `set_policy_bucket(name, capacity, refill_per_second)`; the bucket starts full, refills monotonically, and can use an injected clock in deterministic tests. These buckets are process-local and do not provide cross-process or cluster-wide quotas. This API does not load Lua policy source or implement the reference transform/route and principal-capability ACL hooks. `DurableQueue::replay_dead_letters()` re-enqueues dead-letter frames up to the configured capacity. An empty spool path enables bounded memory-only operation; configured paths use fsynced frames and replay on restart.

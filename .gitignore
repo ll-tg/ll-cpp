@@ -1,0 +1,13 @@
+build/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.spool
+*.bin
+*.log
+.env
+certs/
+.vscode/
+.DS_Store
+api.min.json

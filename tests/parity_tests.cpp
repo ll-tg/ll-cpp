@@ -1,0 +1,530 @@
+#include <dsl.hpp>
+#include <llcpp.hpp>
+
+#include <cassert>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <vector>
+
+namespace {
+
+class MemoryStorage final : public llcpp::Storage {
+ public:
+  bool put(const std::string& key, const std::string& value) override {
+    values[key] = value;
+    return true;
+  }
+  std::optional<std::string> get(const std::string& key) override {
+    const auto found = values.find(key);
+    if (found == values.end()) return std::nullopt;
+    return found->second;
+  }
+  bool erase(const std::string& key) override { return values.erase(key) != 0; }
+  bool close() override { ++close_count; return close_result; }
+
+  std::map<std::string, std::string> values;
+  unsigned close_count = 0;
+  bool close_result = true;
+};
+
+void expects_invalid(const std::string& source, const std::string& fragment) {
+  try {
+    (void)llcpp::compile_dsl(source);
+    assert(false && "expected DSL compilation to fail");
+  } catch (const std::invalid_argument& error) {
+    assert(std::string(error.what()).find(fragment) != std::string::npos);
+  }
+}
+
+void test_dsl_compilation() {
+  const auto generated = llcpp::compile_dsl(
+      "// native extension is intentional\n"
+      "/start \"Welcome\\nback\"\n"
+      "text \"Echo: {text}\"\n"
+      "callback_query \"Received\" alert\n"
+      "/location 16.8409 96.1735\n");
+  assert(generated.find("bot.route(\"/start\"") != std::string::npos);
+  assert(generated.find("context.action(\"text\"") != std::string::npos);
+  assert(generated.find("context.action(\"callback_query\"") != std::string::npos);
+  assert(generated.find("16.8409") != std::string::npos);
+  assert(llcpp::looks_like_dsl("/start \"Welcome\"\n"));
+  assert(!llcpp::looks_like_dsl("#include <llcpp.hpp>\n"));
+
+  expects_invalid("@lua bot { print(\"no\") }\n", "@language");
+  expects_invalid("go:handler \"no\"\n", "foreign-language");
+  expects_invalid("event:message \"no\"\n", "event:");
+  expects_invalid("/start \"one\"\n/start \"two\"\n", "duplicate route");
+  expects_invalid("/send \"Choose\" [broken]\n", "keyboard");
+  expects_invalid("/set-chat-permissions {broken}\n", "invalid JSON object");
+  expects_invalid("/set-chat-permissions {\"permissions\":}\n", "invalid JSON object");
+}
+
+void test_webhook_update_id_admission() {
+  assert(llcpp::valid_webhook_update(R"({"update_id":0,"message":{}})"));
+  assert(llcpp::valid_webhook_update(R"({"update_id":7,"message":{}})"));
+  assert(!llcpp::valid_webhook_update(R"({"update_id":-1,"message":{}})"));
+}
+
+void test_api_transport_and_validation() {
+  llcpp::Config config;
+  std::string method;
+  std::string form;
+  llcpp::Api api(config, [&](const std::string& received_method, const std::string& received_form) {
+    method = received_method;
+    form = received_form;
+    return R"({"ok":true,"result":{"message_id":7}})";
+  });
+
+  assert(llcpp::Api::canonical_method("send_message") == "sendMessage");
+  assert(llcpp::Api::canonical_method("get-chat") == "getChat");
+  assert(api.send_text("123", "hello") .find("ok") != std::string::npos);
+  assert(method == "sendMessage");
+  assert(form.find("chat_id=123") != std::string::npos);
+  assert(form.find("text=hello") != std::string::npos);
+
+  std::string compatibility_form;
+  llcpp::Api compatibility(config, [&](const std::string& received_method, const std::string& received_form) {
+    assert(received_method == "sendMessage");
+    compatibility_form = received_form;
+    return R"({"ok":true,"result":true})";
+  });
+  compatibility.call("sendMessage", std::string("chat_id=123&text=hello&reply_markup=") +
+      "{\"keyboard\":[[{\"request_user\":{\"request_id\":7}}]],\"resize_keyboard\":true}");
+  assert(compatibility_form.find("request_users") != std::string::npos);
+  assert(compatibility_form.find("request_user%22") == std::string::npos);
+  compatibility.call("sendMessage", std::string("chat_id=123&text=hello&reply_markup=") +
+      "{\"keyboard\":[[{\"type\":\"KeyboardButtonRequestUser\"}]]}");
+  assert(compatibility_form.find("KeyboardButtonRequestUsers") != std::string::npos);
+  try {
+    (void)compatibility.call("sendMessage", std::string("chat_id=123&text=hello&reply_markup=") +
+        "{\"request_user\":{},\"request_users\":{}}");
+    assert(false && "ambiguous Telegram keyboard aliases must fail");
+  } catch (const std::invalid_argument& error) {
+    assert(std::string(error.what()).find("both request_user and request_users") != std::string::npos);
+  }
+
+  try {
+    (void)api.call("sendMessage", "chat_id=123");
+    assert(false && "missing Telegram text should fail validation");
+  } catch (const std::invalid_argument& error) {
+    assert(std::string(error.what()).find("text") != std::string::npos);
+  }
+
+  llcpp::Api failing(config, [](const std::string&, const std::string&) {
+    return R"({"ok":false,"error_code":400,"description":"Bad Request: chat not found"})";
+  });
+  try {
+    (void)failing.send_text("123", "hello");
+    assert(false && "Telegram ok=false response should fail");
+  } catch (const std::runtime_error& error) {
+    assert(std::string(error.what()).find("chat not found") != std::string::npos);
+  }
+}
+
+void test_dispatch_and_one_pass_expansion() {
+  llcpp::Config config;
+  llcpp::Bot bot(config);
+  std::string observed_method;
+  std::string observed_form;
+  bot.api().set_transport([&](const std::string& method, const std::string& form) {
+    observed_method = method;
+    observed_form = form;
+    return R"({"ok":true,"result":{"message_id":8}})";
+  });
+
+  bool called = false;
+  bot.on("text", [&](llcpp::Context& context) {
+    called = true;
+    assert(context.text() == "hello {text}");
+    assert(context.expand("{text}") == "hello {text}");
+    context.reply("value={text}");
+    return true;
+  });
+
+  llcpp::Update update{42, R"({"update_id":42,"message":{"chat":{"id":123},"text":"hello {text}"}})"};
+  assert(bot.dispatch(update));
+  assert(called);
+  assert(observed_method == "sendMessage");
+  assert(observed_form.find("value%3Dhello%20%7Btext%7D") != std::string::npos);
+}
+
+void test_case_insensitive_shortest_modifiers() {
+  const auto generated = llcpp::compile_dsl("text \"Hello\" html quiet PIN\n");
+  assert(generated.find("\"html\"") != std::string::npos);
+  assert(generated.find("\"PIN\"") != std::string::npos);
+
+  llcpp::Config config;
+  std::vector<std::pair<std::string, std::string>> calls;
+  llcpp::Api api(config, [&](const std::string& method, const std::string& form) {
+    calls.emplace_back(method, form);
+    return R"({"ok":true,"result":{"message_id":73}})";
+  });
+  const llcpp::Update update{73, R"({"update_id":73,"message":{"chat":{"id":123},"message_id":9,"text":"trigger"}})"};
+  llcpp::Context context(update, api);
+
+  context.action("text", {"Hello", "html", "quiet", "PIN"});
+  assert(calls.size() == 2);
+  assert(calls[0].first == "sendMessage");
+  assert(calls[0].second.find("parse_mode=HTML") != std::string::npos);
+  assert(calls[0].second.find("disable_notification=true") != std::string::npos);
+  assert(calls[1].first == "pinChatMessage");
+  assert(calls[1].second.find("message_id=73") != std::string::npos);
+
+  context.action("text", {"Styled", "mArKdOwNv2", "NoTiFy"});
+  assert(calls.size() == 3);
+  assert(calls[2].first == "sendMessage");
+  assert(calls[2].second.find("parse_mode=MarkdownV2") != std::string::npos);
+  assert(calls[2].second.find("disable_notification=false") != std::string::npos);
+
+  const auto poll_dsl = llcpp::compile_dsl("/poll \"Question?\" [Yes, No] hTmL QuIeT\n");
+  assert(poll_dsl.find("hTmL") != std::string::npos);
+  context.action("poll", {"Question?", "[Yes, No]", "hTmL", "QuIeT"});
+  assert(calls.size() == 4);
+  assert(calls[3].first == "sendPoll");
+  assert(calls[3].second.find("question_parse_mode=HTML") != std::string::npos);
+  assert(calls[3].second.find("disable_notification=true") != std::string::npos);
+
+  const auto keyboard_dsl = llcpp::compile_dsl(
+      R"(/send "Choose" ["Button one":"callback one, and more", Next:go])" "\n");
+  assert(keyboard_dsl.find("callback one, and more") != std::string::npos);
+  context.action("send", {"Choose", R"(["Button one":"callback one, and more", Next:go])"});
+  assert(calls.size() == 5);
+  assert(calls[4].first == "sendMessage");
+  assert(calls[4].second.find("Button%20one") != std::string::npos);
+  assert(calls[4].second.find("callback%20one%2C%20and%20more") != std::string::npos);
+
+  assert(llcpp::compile_dsl("callback_query \"Received\" ALERT\n").find("ALERT") != std::string::npos);
+  const llcpp::Update callback_update{74, R"({"update_id":74,"callback_query":{"id":"cb-1","data":"go"}})"};
+  llcpp::Context callback_context(callback_update, api);
+  callback_context.action("callback_query", {"Received", "ALERT"});
+  assert(calls.size() == 6);
+  assert(calls[5].first == "answerCallbackQuery");
+  assert(calls[5].second.find("show_alert=true") != std::string::npos);
+}
+
+
+void test_schema_and_durable_queue() {
+  llcpp::Schema schema;
+  std::string error;
+  assert(schema.fetch("https://raw.githubusercontent.com/ll-tg/api/main/api.min.json", &error));
+  assert(schema.loaded());
+  assert(schema.method_count() >= 190);
+  assert(schema.has_method("sendMessage"));
+  assert(schema.method("sendMessage") != nullptr);
+
+  llcpp::Config title_config;
+  std::string title_method, title_form;
+  llcpp::Api title_api(title_config, [&](const std::string& method, const std::string& form) {
+    title_method = method;
+    title_form = form;
+    return R"({"ok":true,"result":true})";
+  });
+  const llcpp::Update title_update{101, R"({"update_id":101,"message":{"chat":{"id":123},"text":"trigger"}})"};
+  llcpp::Context title_context(title_update, title_api, {}, &schema);
+  title_context.action("chat-title", {"HTML"});
+  assert(title_method == "setChatTitle");
+  assert(title_form.find("title=HTML") != std::string::npos);
+  assert(title_form.find("parse_mode") == std::string::npos);
+  title_context.action("location", {"16.8409", "96.1735", "mute"});
+  assert(title_method == "sendLocation");
+  assert(title_form.find("disable_notification=true") != std::string::npos);
+  title_context.action("album", {"[photo:https://example.test/a.jpg,video:BAACAg]", "mute"});
+  assert(title_method == "sendMediaGroup");
+  assert(title_form.find("disable_notification=true") != std::string::npos);
+
+  const auto root = std::filesystem::temp_directory_path() / "llcpp-parity-queue";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+  const auto spool = (root / "updates.spool").string();
+  const auto dead = (root / "dead-letter.bin").string();
+  {
+    llcpp::DurableQueue queue(2, spool, dead);
+    llcpp::Update update{99, R"({"update_id":99})"};
+    assert(queue.push(update));
+    llcpp::Update popped;
+    assert(queue.pop(&popped));
+    assert(popped.id == 99);
+    assert(queue.ack(popped));
+    assert(queue.size() == 0);
+  }
+  {
+    llcpp::DurableQueue queue(2, spool, dead);
+    assert(queue.size() == 0);
+    llcpp::Update update{100, R"({"update_id":100})"};
+    assert(queue.push(update));
+    llcpp::Update popped;
+    assert(queue.pop(&popped));
+    queue.fail(popped, 0);
+    assert(queue.size() == 0);
+    assert(std::filesystem::exists(dead));
+  }
+  {
+    llcpp::DurableQueue queue(2, spool, dead);
+    assert(queue.replay_dead_letters() == 1);
+    llcpp::Update replayed;
+    assert(queue.pop(&replayed));
+    assert(replayed.id == 100);
+    assert(queue.ack(replayed));
+  }
+  {
+    llcpp::DurableQueue queue(2, "", "");
+    llcpp::Update before_stop{101, "before-stop"};
+    assert(queue.push(before_stop));
+    llcpp::Update popped;
+    assert(queue.pop(&popped));
+    assert(queue.ack(popped));
+    queue.stop();
+    assert(!queue.push({102, "while-stopped"}));
+    queue.resume();
+    assert(queue.push({103, "after-resume"}));
+    assert(queue.pop(&popped));
+    assert(popped.id == 103);
+    assert(queue.ack(popped));
+  }
+  std::filesystem::remove_all(root);
+}
+
+void test_file_lease_ownership_expiry_and_recovery() {
+  using Clock = std::chrono::system_clock;
+  const auto now = Clock::time_point(std::chrono::seconds(1'700'000'000));
+  const auto root = std::filesystem::temp_directory_path() / "llcpp-parity-leases";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+
+  constexpr int contender_count = 8;
+  std::vector<std::shared_ptr<llcpp::LeaseCoordinator>> nodes;
+  for (int i = 0; i < contender_count; ++i) {
+    nodes.push_back(std::make_shared<llcpp::LeaseCoordinator>(
+        std::make_shared<llcpp::FileLeaseBackend>((root / "race").string()),
+        "poller", "node-" + std::to_string(i), std::chrono::seconds(10)));
+  }
+  std::atomic<int> ready{0};
+  std::atomic<bool> go{false};
+  std::atomic<int> winner{-1};
+  std::atomic<int> acquired{0};
+  std::vector<std::thread> contenders;
+  for (int i = 0; i < contender_count; ++i) {
+    contenders.emplace_back([&, i] {
+      ready.fetch_add(1);
+      while (!go.load()) std::this_thread::yield();
+      if (nodes[i]->acquire(now)) {
+        acquired.fetch_add(1);
+        winner.store(i);
+      }
+    });
+  }
+  while (ready.load() != contender_count) std::this_thread::yield();
+  go.store(true);
+  for (auto& thread : contenders) thread.join();
+  assert(acquired.load() == 1);
+  const int owner_index = winner.load();
+  assert(owner_index >= 0 && nodes[owner_index]->held());
+  const auto original_epoch = nodes[owner_index]->epoch();
+  const int rival_index = (owner_index + 1) % contender_count;
+  assert(!nodes[rival_index]->acquire(now + std::chrono::seconds(1)));
+  assert(nodes[owner_index]->renew(now + std::chrono::seconds(5)));
+  assert(nodes[owner_index]->epoch() == original_epoch);
+  assert(nodes[owner_index]->valid(now + std::chrono::seconds(14)));
+  assert(!nodes[owner_index]->valid(now + std::chrono::seconds(15)));
+  assert(!nodes[rival_index]->acquire(now + std::chrono::seconds(14)));
+  assert(nodes[rival_index]->acquire(now + std::chrono::seconds(16)));
+  assert(nodes[rival_index]->epoch() == original_epoch + 1);
+  assert(!nodes[owner_index]->renew(now + std::chrono::seconds(16)));
+  assert(!std::make_shared<llcpp::FileLeaseBackend>((root / "race").string())->release(
+      "poller", "node-" + std::to_string(owner_index), original_epoch));
+  assert(nodes[rival_index]->release());
+
+  const auto recovery_path = root / "recovery";
+  std::filesystem::create_directories(recovery_path);
+  auto recovery_backend = std::make_shared<llcpp::FileLeaseBackend>(recovery_path.string());
+  llcpp::LeaseCoordinator recovering(recovery_backend, "worker", "node-recover", std::chrono::seconds(10));
+  llcpp::LeaseCoordinator takeover(recovery_backend, "worker", "node-takeover", std::chrono::seconds(10));
+  assert(recovering.acquire(now));
+  const auto recovery_epoch = recovering.epoch();
+  const auto displaced = root / "recovery-displaced";
+  std::filesystem::rename(recovery_path, displaced);
+  { std::ofstream obstruction(recovery_path); obstruction << "not a directory"; }
+  assert(!recovering.renew(now + std::chrono::seconds(1)));
+  std::filesystem::remove(recovery_path);
+  std::filesystem::rename(displaced, recovery_path);
+  assert(recovering.acquire(now + std::chrono::seconds(2)));
+  assert(recovering.epoch() == recovery_epoch);
+  assert(takeover.acquire(now + std::chrono::seconds(13)));
+  assert(takeover.epoch() == recovery_epoch + 1);
+  assert(!recovering.renew(now + std::chrono::seconds(13)));
+  assert(takeover.release());
+
+  llcpp::Config polling;
+  polling.mode = "polling";
+  polling.spool_path.clear();
+  polling.dead_letter_path.clear();
+  llcpp::Runtime too_short(polling);
+  assert(too_short.set_poller_lease(std::make_shared<llcpp::LeaseCoordinator>(
+      recovery_backend, "short-poller", "node-short", std::chrono::seconds(45))));
+  std::string error;
+  assert(!too_short.start([](const llcpp::Update&) { return true; }, &error));
+  assert(error == "poller lease TTL must exceed 45 seconds");
+
+  llcpp::LeaseCoordinator poller_blocker(recovery_backend, "runtime-poller", "node-active", std::chrono::seconds(60));
+  assert(poller_blocker.acquire(Clock::now()));
+  llcpp::Runtime runtime(polling);
+  assert(runtime.set_poller_lease(std::make_shared<llcpp::LeaseCoordinator>(
+      recovery_backend, "runtime-poller", "node-waiting", std::chrono::seconds(60))));
+  assert(!runtime.start([](const llcpp::Update&) { return true; }, &error));
+  assert(error == "poller lease unavailable");
+  assert(!runtime.poller_lease_held());
+  assert(poller_blocker.release());
+  std::filesystem::remove_all(root);
+}
+
+void test_runtime_hooks_and_lifecycle() {
+  llcpp::Config config;
+  config.mode = "invalid";
+  config.spool_path = (std::filesystem::temp_directory_path() / "llcpp-hooks.spool").string();
+  config.dead_letter_path = (std::filesystem::temp_directory_path() / "llcpp-hooks.dlq").string();
+  llcpp::Runtime runtime(config);
+  std::string error;
+  assert(!runtime.start([](const llcpp::Update&) { return true; }, &error));
+  assert(error.find("mode") != std::string::npos);
+
+  llcpp::Config valid;
+  valid.spool_path.clear();
+  valid.dead_letter_path.clear();
+  llcpp::Runtime hooked(valid);
+  hooked.set_middleware([](llcpp::Update& update) { update.payload += "-transformed"; return true; });
+  bool reloaded = false;
+  assert(hooked.reload([&](const llcpp::Update& update) { reloaded = update.payload == "payload-transformed"; return true; }));
+  assert(hooked.health() == "stopped");
+  assert(hooked.enqueue({1, "payload"}));
+  assert(hooked.metrics().find("llcpp_queue_depth 1") != std::string::npos);
+  assert(!reloaded);
+}
+
+void test_policy_decisions_and_rate_limit() {
+  auto now = std::chrono::steady_clock::time_point{};
+  llcpp::PolicyRateLimiter limiter([&now] { return now; });
+  limiter.set_bucket("chat", 3, 2.0);
+  assert(limiter.allow({true, "chat", 3}));
+  assert(!limiter.allow({true, "chat", 1}));
+  now += std::chrono::milliseconds(499);
+  assert(!limiter.allow({true, "chat", 1}));
+  now += std::chrono::milliseconds(1);
+  assert(limiter.allow({true, "chat", 1}));
+  assert(limiter.allow({true, "", 100}));
+  assert(limiter.allow({true, "chat", 0}));
+  assert(!limiter.allow({false, "", 0}));
+  assert(!limiter.allow({true, "unconfigured", 1}));
+  assert(!limiter.allow({true, "chat", -1}));
+
+  now -= std::chrono::milliseconds(250);
+  assert(!limiter.allow({true, "chat", 1}));
+  now += std::chrono::milliseconds(750);
+  assert(limiter.allow({true, "chat", 1}));
+
+  try {
+    limiter.set_bucket("invalid", 0, 1.0);
+    assert(false && "zero-capacity policy bucket must fail");
+  } catch (const std::invalid_argument&) {
+  }
+  try {
+    limiter.set_bucket("invalid", 1, 0.0);
+    assert(false && "zero-refill policy bucket must fail");
+  } catch (const std::invalid_argument&) {
+  }
+}
+
+void test_runtime_policy_admission() {
+  llcpp::Config config;
+  config.spool_path.clear();
+  config.dead_letter_path.clear();
+  llcpp::Runtime runtime(config);
+  auto now = std::chrono::steady_clock::time_point{};
+  runtime.set_policy_clock([&now] { return now; });
+  runtime.set_policy_bucket("incoming", 1, 1.0);
+  unsigned rejected_audits = 0;
+  runtime.set_audit_hook([&](const llcpp::Update&, const std::string& event) {
+    if (event == "rejected") ++rejected_audits;
+  });
+  runtime.set_policy_hook([](const llcpp::Update& update) {
+    if (update.id == 2) return llcpp::PolicyDecision{false, "incoming", 1};
+    if (update.id == 5) throw std::runtime_error("policy failure");
+    return llcpp::PolicyDecision{true, "incoming", 1};
+  });
+
+  assert(runtime.enqueue({1, "accepted"}));
+  assert(!runtime.enqueue({2, "policy denied"}));
+  assert(!runtime.enqueue({3, "rate limited"}));
+  now += std::chrono::seconds(1);
+  assert(runtime.enqueue({4, "refilled"}));
+  assert(!runtime.enqueue({5, "hook failure"}));
+  assert(rejected_audits == 3);
+  assert(runtime.metrics_state().enqueued.load() == 2);
+  assert(runtime.metrics_state().rejected.load() == 3);
+  assert(runtime.metrics().find("llcpp_queue_depth 2") != std::string::npos);
+}
+
+void test_injected_storage_contract_and_lifecycle() {
+  llcpp::Config config;
+  config.spool_path.clear();
+  config.dead_letter_path.clear();
+  auto storage = std::make_shared<MemoryStorage>();
+  {
+    llcpp::Runtime runtime(config, storage);
+    assert(runtime.storage() == storage.get());
+    assert(!runtime.storage()->get("missing"));
+    assert(runtime.storage()->put("session", "active"));
+    assert(runtime.storage()->get("session") == std::optional<std::string>("active"));
+    assert(!runtime.storage()->erase("missing"));
+    assert(runtime.storage()->erase("session"));
+    assert(!runtime.storage()->get("session"));
+
+    assert(runtime.stop());
+    assert(storage->close_count == 1);
+    assert(runtime.stop());
+    assert(storage->close_count == 1);
+    std::string error;
+    assert(!runtime.start([](const llcpp::Update&) { return true; }, &error));
+    assert(error.find("storage is already closed") != std::string::npos);
+  }
+  assert(storage->close_count == 1);
+
+  auto failing_storage = std::make_shared<MemoryStorage>();
+  failing_storage->close_result = false;
+  {
+    llcpp::Runtime runtime(config, failing_storage);
+    assert(!runtime.stop());
+    assert(!runtime.stop());
+  }
+  assert(failing_storage->close_count == 1);
+
+  auto destructor_storage = std::make_shared<MemoryStorage>();
+  {
+    llcpp::Runtime runtime(config, destructor_storage);
+    assert(runtime.storage() == destructor_storage.get());
+  }
+  assert(destructor_storage->close_count == 1);
+}
+
+}  // namespace
+
+int main() {
+  test_webhook_update_id_admission();
+  test_dsl_compilation();
+  test_api_transport_and_validation();
+  test_dispatch_and_one_pass_expansion();
+  test_case_insensitive_shortest_modifiers();
+  test_schema_and_durable_queue();
+  test_file_lease_ownership_expiry_and_recovery();
+  test_runtime_hooks_and_lifecycle();
+  test_policy_decisions_and_rate_limit();
+  test_runtime_policy_admission();
+  test_injected_storage_contract_and_lifecycle();
+  return 0;
+}
