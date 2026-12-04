@@ -212,7 +212,7 @@ class IntervalScheduler {
   using Callback = std::function<void()>;
   IntervalScheduler() = default;
   ~IntervalScheduler();
-  void add(std::chrono::milliseconds every, Callback callback);
+  bool add(std::chrono::milliseconds every, Callback callback);
   bool start();
   void stop();
   bool running() const;
@@ -380,6 +380,7 @@ class Bot {
   Bot& event(const std::string& update_type, ContextHandler handler);
   Bot& on_event(const std::string& update_type, ContextHandler handler);
   bool dispatch(const Update& update);
+  bool every(std::chrono::milliseconds interval, IntervalScheduler::Callback callback);
   bool start(std::string* error = nullptr);
   void stop();
   bool reload();
@@ -391,6 +392,7 @@ class Bot {
   Config config_;
   Runtime runtime_;
   Api api_;
+  IntervalScheduler scheduler_;
   std::vector<Route> routes_;
 };
 

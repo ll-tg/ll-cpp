@@ -540,6 +540,53 @@ void test_interval_scheduler_lifecycle() {
   assert(calls == 1);
 }
 
+void test_bot_interval_scheduler_lifecycle() {
+  llcpp::Config invalid_config;
+  invalid_config.mode = "invalid";
+  llcpp::Bot failed(invalid_config);
+  assert(failed.every(std::chrono::milliseconds(5), [] {}));
+  std::string error;
+  assert(!failed.start(&error));
+  assert(error.find("mode") != std::string::npos);
+  assert(failed.every(std::chrono::milliseconds(5), [] {}));
+
+  const auto schema_path =
+      std::filesystem::temp_directory_path() / "llcpp-scheduler-schema.json";
+  {
+    std::ofstream schema(schema_path);
+    schema << R"({"version":"test","methods":{"sendMessage":{}}})";
+    assert(schema.good());
+  }
+  llcpp::Config config;
+  config.schema_url = "file://" + schema_path.string();
+  config.spool_path.clear();
+  config.dead_letter_path.clear();
+  llcpp::Bot bot(config);
+  std::atomic<int> calls{0};
+  std::atomic<bool> entered{false};
+  std::atomic<bool> release{false};
+  std::atomic<bool> stopped{false};
+  assert(bot.every(std::chrono::milliseconds(5), [&] {
+    ++calls;
+    entered = true;
+    while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }));
+  assert(bot.start(&error));
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (!entered && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  assert(entered);
+  assert(!bot.every(std::chrono::milliseconds(5), [] {}));
+  std::thread stopper([&] { bot.stop(); stopped = true; });
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  assert(!stopped);
+  release = true;
+  stopper.join();
+  assert(stopped);
+  assert(calls == 1);
+  std::filesystem::remove(schema_path);
+}
+
 }  // namespace
 
 int main() {
@@ -555,5 +602,6 @@ int main() {
   test_runtime_policy_admission();
   test_injected_storage_contract_and_lifecycle();
   test_interval_scheduler_lifecycle();
+  test_bot_interval_scheduler_lifecycle();
   return 0;
 }

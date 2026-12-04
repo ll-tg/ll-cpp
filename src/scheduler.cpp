@@ -4,11 +4,13 @@ namespace llcpp {
 
 IntervalScheduler::~IntervalScheduler() { stop(); }
 
-void IntervalScheduler::add(std::chrono::milliseconds every,
+bool IntervalScheduler::add(std::chrono::milliseconds every,
                             Callback callback) {
-  if (every.count() <= 0 || !callback) return;
+  if (every.count() <= 0 || !callback) return false;
   std::lock_guard<std::mutex> lock(mutex_);
+  if (running_) return false;
   tasks_.push_back(Task{every, std::move(callback)});
+  return true;
 }
 
 bool IntervalScheduler::start() {
