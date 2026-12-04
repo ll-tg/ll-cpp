@@ -9,7 +9,7 @@ include(CTest)
 option(LLCPP_BUILD_RUNTIME "Build the ll-cpp runtime executable" ON)
 option(LLCPP_BUILD_EXAMPLES "Build lazygram examples" ON)
 
-add_library(llcpp src/llcpp.cpp src/dsl.cpp src/coordination.cpp)
+add_library(llcpp src/llcpp.cpp src/dsl.cpp src/coordination.cpp src/scheduler.cpp)
 target_include_directories(llcpp PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/lib> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_options(llcpp PRIVATE -Wall -Wextra -Wpedantic)
 find_package(Threads REQUIRED)

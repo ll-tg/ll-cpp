@@ -207,6 +207,26 @@ class PolicyRateLimiter {
   std::mutex mutex_;
 };
 
+class IntervalScheduler {
+ public:
+  using Callback = std::function<void()>;
+  IntervalScheduler() = default;
+  ~IntervalScheduler();
+  void add(std::chrono::milliseconds every, Callback callback);
+  bool start();
+  void stop();
+  bool running() const;
+ private:
+  struct Task { std::chrono::milliseconds every; Callback callback; };
+  void run_task(Task task);
+  mutable std::mutex mutex_;
+  std::mutex lifecycle_mutex_;
+  std::condition_variable cv_;
+  std::vector<Task> tasks_;
+  std::vector<std::thread> threads_;
+  bool running_ = false;
+};
+
 struct MessageOptions {
   std::string parse_mode; // HTML, Markdown, or MarkdownV2
   std::optional<bool> disable_notification; // unset preserves Telegram default; false explicitly unmutes

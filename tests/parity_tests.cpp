@@ -512,6 +512,34 @@ void test_injected_storage_contract_and_lifecycle() {
   assert(destructor_storage->close_count == 1);
 }
 
+void test_interval_scheduler_lifecycle() {
+  llcpp::IntervalScheduler scheduler;
+  std::atomic<int> calls{0};
+  std::atomic<bool> entered{false};
+  std::atomic<bool> release{false};
+  std::atomic<bool> stopped{false};
+  scheduler.add(std::chrono::milliseconds(0), [&] { assert(false); });
+  scheduler.add(std::chrono::milliseconds(5), [&] {
+    ++calls;
+    entered = true;
+    while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  });
+  assert(scheduler.start());
+  assert(!scheduler.start());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (!entered && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  assert(entered);
+  std::thread stopper([&] { scheduler.stop(); stopped = true; });
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  assert(!stopped);
+  release = true;
+  stopper.join();
+  assert(stopped);
+  assert(!scheduler.running());
+  assert(calls == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -526,5 +554,6 @@ int main() {
   test_policy_decisions_and_rate_limit();
   test_runtime_policy_admission();
   test_injected_storage_contract_and_lifecycle();
+  test_interval_scheduler_lifecycle();
   return 0;
 }
