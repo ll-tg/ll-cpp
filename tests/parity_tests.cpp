@@ -218,6 +218,8 @@ void test_schema_and_durable_queue() {
   assert(schema.method_count() >= 190);
   assert(schema.has_method("sendMessage"));
   assert(schema.method("sendMessage") != nullptr);
+  const auto shortened_route = llcpp::compile_dsl("/available-gifts\n", schema);
+  assert(shortened_route.find("context.action(\"/available-gifts\"") != std::string::npos);
 
   llcpp::Config title_config;
   std::string title_method, title_form;
@@ -232,6 +234,11 @@ void test_schema_and_durable_queue() {
   assert(title_method == "setChatTitle");
   assert(title_form.find("title=HTML") != std::string::npos);
   assert(title_form.find("parse_mode") == std::string::npos);
+  title_context.action("available-gifts", {});
+  assert(title_method == "getAvailableGifts");
+  title_context.action("get-chat", {});
+  assert(title_method == "getChat");
+  assert(title_form.find("chat_id=123") != std::string::npos);
   title_context.action("location", {"16.8409", "96.1735", "mute"});
   assert(title_method == "sendLocation");
   assert(title_form.find("disable_notification=true") != std::string::npos);

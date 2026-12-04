@@ -376,11 +376,59 @@ bool looks_like_dsl(const std::string& source) {
 namespace {
 std::string method_slug(const std::string& name) {
   std::string slug;
+  bool previous_lower_or_digit = false;
   for (char c : name) {
-    if (std::isupper(static_cast<unsigned char>(c))) { slug += '-'; slug += static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
-    else slug += c;
+    if (std::isupper(static_cast<unsigned char>(c))) {
+      if (previous_lower_or_digit) slug += '-';
+      slug += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      previous_lower_or_digit = false;
+    } else {
+      slug += c;
+      previous_lower_or_digit = std::islower(static_cast<unsigned char>(c)) || std::isdigit(static_cast<unsigned char>(c));
+    }
   }
   return slug;
+}
+std::string shortest_method_route(const std::string& method, const std::string& full) {
+  static const std::set<std::string> prefixes = {
+    "add","answer","approve","ban","close","convert","copy","create","decline",
+    "delete","edit","export","forward","get","gift","hide","leave","log","open",
+    "pin","post","promote","read","refund","remove","reopen","replace","repost",
+    "restrict","revoke","save","send","set","stop","transfer","unban","unhide",
+    "unpin","upgrade","upload","verify"
+  };
+  const auto separator = full.find('-');
+  if (separator == std::string::npos || separator + 1 == full.size() ||
+      prefixes.count(full.substr(0, separator)) == 0) return full;
+  std::size_t prefix_length = 0;
+  while (prefix_length < method.size() && method[prefix_length] >= 'a' && method[prefix_length] <= 'z') ++prefix_length;
+  return prefix_length == 0 ? full : full.substr(separator + 1);
+}
+const Schema::Method* canonical_schema_method(const Schema& schema, const std::string& route) {
+  static const std::map<std::string, std::string> preferred = {
+    {"sendMessage","send"},{"sendPhoto","photo"},{"sendDocument","document"},
+    {"sendLocation","location"},{"sendPoll","poll"},{"editMessageText","edit"},
+    {"sendMediaGroup","album"},{"forwardMessage","forward"},{"copyMessage","copy"},
+    {"getUpdates","updates"},{"setWebhook","webhook"},{"deleteWebhook","off"},
+    {"banChatMember","ban"},{"getChatMemberCount","count"}
+  };
+  std::map<std::string, std::size_t> candidate_counts;
+  std::map<std::string, std::string> candidates;
+  for (const auto& item : schema.methods()) {
+    if (item.first == "answerCallbackQuery" || item.first == "answerInlineQuery") continue;
+    const auto alias = preferred.find(item.first);
+    const std::string candidate = alias == preferred.end()
+      ? shortest_method_route(item.first, method_slug(item.first)) : alias->second;
+    candidates[item.first] = candidate;
+    ++candidate_counts[candidate];
+  }
+  for (const auto& item : candidates) {
+    const auto preferred_alias = preferred.find(item.first);
+    const std::string canonical = preferred_alias != preferred.end() || candidate_counts[item.second] == 1
+      ? item.second : method_slug(item.first);
+    if (canonical == route) return schema.method(item.first);
+  }
+  return nullptr;
 }
 std::string compile_dsl_impl(const std::string& source, const Schema* schema) {
   std::string output;
@@ -398,9 +446,7 @@ std::string compile_dsl_impl(const std::string& source, const Schema* schema) {
     const bool text_route = pattern == "text";
     const std::string route_name = !pattern.empty() && pattern[0] == '/' ? pattern.substr(1) : std::string{};
     const Schema::Method* schema_method = nullptr;
-    if (schema && !route_name.empty()) {
-      for (const auto& item : schema->methods()) if (method_slug(item.first) == route_name) { schema_method = &item.second; break; }
-    }
+    if (schema && !route_name.empty()) schema_method = canonical_schema_method(*schema, route_name);
     bool valid = text_route || (!pattern.empty() && pattern[0] == '/' &&
                                 (routes().count(route_name) != 0 || schema_method || pattern == "/pin" || pattern == "/help" || (!suffix.empty() && suffix[0] == '"')));
     if (!valid) {
@@ -414,7 +460,8 @@ std::string compile_dsl_impl(const std::string& source, const Schema* schema) {
     if (!seen.insert(pattern).second) fail(statement.line, "duplicate route: " + pattern);
     const bool no_argument_action = pattern == "/forward" || pattern == "/copy" || pattern == "/updates" || pattern == "/off";
     if (suffix.empty()) {
-      if (!no_argument_action && !(schema_method && schema_method->fields.empty())) fail(statement.line, "route requires a quoted reply, API values, or a language target");
+      const bool schema_args_optional = schema_method && std::none_of(schema_method->fields.begin(), schema_method->fields.end(), [](const Schema::Field& field) { return field.required && field.name != "chat_id"; });
+      if (!no_argument_action && !schema_args_optional) fail(statement.line, "route requires a quoted reply, API values, or a language target");
       output += action_call(pattern, pattern, {});
       continue;
     }

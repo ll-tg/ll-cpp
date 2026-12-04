@@ -374,10 +374,47 @@ std::string Context::action(const std::string& action_route,const std::vector<st
   auto split=[](const std::string& input){std::vector<std::string> out;std::string item;bool quoted=false,escape=false;for(char c:input){if(escape){item+=c;escape=false;continue;}if(c=='\\'&&quoted){escape=true;continue;}if(c=='"'){quoted=!quoted;continue;}if(c==','&&!quoted){auto v=trim(item);if(!v.empty())out.push_back(v);item.clear();}else item+=c;}auto v=trim(item);if(!v.empty())out.push_back(v);return out;};
   auto method_for_route=[&]() -> const Schema::Method* {
     if(!schema_)return nullptr;
+    static const std::map<std::string,std::string> preferred={
+      {"sendMessage","send"},{"sendPhoto","photo"},{"sendDocument","document"},
+      {"sendLocation","location"},{"sendPoll","poll"},{"editMessageText","edit"},
+      {"sendMediaGroup","album"},{"forwardMessage","forward"},{"copyMessage","copy"},
+      {"getUpdates","updates"},{"setWebhook","webhook"},{"deleteWebhook","off"},
+      {"banChatMember","ban"},{"getChatMemberCount","count"}
+    };
+    static const std::set<std::string> action_prefixes={
+      "add","answer","approve","ban","close","convert","copy","create","decline",
+      "delete","edit","export","forward","get","gift","hide","leave","log","open",
+      "pin","post","promote","read","refund","remove","reopen","replace","repost",
+      "restrict","revoke","save","send","set","stop","transfer","unban","unhide",
+      "unpin","upgrade","upload","verify"
+    };
+    std::map<std::string,std::string> candidates;
+    std::map<std::string,std::size_t> counts;
     for(const auto& item:schema_->methods()){
-      std::string slug;
-      for(char c:item.first){if(std::isupper(static_cast<unsigned char>(c))){slug+='-';slug+=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));}else slug+=c;}
-      if(slug==route)return &item.second;
+      if(item.first=="answerCallbackQuery"||item.first=="answerInlineQuery")continue;
+      std::string full;bool previous_lower_or_digit=false;
+      for(char c:item.first){
+        if(std::isupper(static_cast<unsigned char>(c))){if(previous_lower_or_digit)full+='-';full+=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));previous_lower_or_digit=false;}
+        else{full+=c;previous_lower_or_digit=std::islower(static_cast<unsigned char>(c))||std::isdigit(static_cast<unsigned char>(c));}
+      }
+      auto forced=preferred.find(item.first);std::string candidate;
+      if(forced!=preferred.end())candidate=forced->second;
+      else{
+        const auto separator=full.find('-');std::size_t prefix_length=0;
+        while(prefix_length<item.first.size()&&item.first[prefix_length]>='a'&&item.first[prefix_length]<='z')++prefix_length;
+        if(separator!=std::string::npos&&separator+1<full.size()&&action_prefixes.count(full.substr(0,separator))&&prefix_length)candidate=full.substr(separator+1);
+        else candidate=full;
+      }
+      candidates[item.first]=candidate;++counts[candidate];
+    }
+    for(const auto& item:candidates){
+      const auto forced=preferred.find(item.first);
+      const auto canonical=forced!=preferred.end()||counts[item.second]==1?item.second:[&]{
+        std::string full;bool previous_lower_or_digit=false;
+        for(char c:item.first){if(std::isupper(static_cast<unsigned char>(c))){if(previous_lower_or_digit)full+='-';full+=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));previous_lower_or_digit=false;}else{full+=c;previous_lower_or_digit=std::islower(static_cast<unsigned char>(c))||std::isdigit(static_cast<unsigned char>(c));}}
+        return full;
+      }();
+      if(canonical==route)return schema_->method(item.first);
     }
     return nullptr;
   };
