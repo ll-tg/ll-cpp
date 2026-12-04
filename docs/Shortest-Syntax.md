@@ -16,4 +16,4 @@ Placeholders include `{text}`, `{chat_id}`, `{update_id}`, `{user_id}`, `{messag
 
 ## Intentional language exception
 
-The C++ runner rejects every lazygram native language block and target reference. `@lua bot { ... }`, `@language name { ... }`, and `/buy lua:purchase` fail with an explicit diagnostic. This language-runtime exclusion is intentional. It is not the only implementation difference: see the [conformance matrix](CONFORMANCE-MATRIX.md) for configuration, storage, cluster-coordination, and policy limitations.
+The C++ runner rejects every embedded foreign-language block and target reference. `@lua bot { ... }`, `@language name { ... }`, and `/buy lua:purchase` fail with an explicit diagnostic. This language-runtime exclusion is intentional. It is not the only implementation difference: see the [conformance matrix](CONFORMANCE-MATRIX.md) for configuration, storage, cluster-coordination, and policy limitations.

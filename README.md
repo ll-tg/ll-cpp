@@ -1,10 +1,10 @@
 # ll-cpp
 
-`ll-cpp` is the native C++17 port of [lazygram](https://github.com/ll-tg/lazygram). It keeps lazygram's import-free shortest route syntax and Telegram runtime behavior where those semantics are expressible in native C++. It does **not** implement lazygram native language blocks or `@language { ... }` syntax. The operational, storage, and configuration parity limits are also documented below; this port does not claim complete feature parity.
+`ll-cpp` is a native C++17 Telegram bot framework. It keeps the import-free shortest route syntax and Telegram runtime behavior where those semantics are expressible in native C++. It does **not** implement native language blocks or `@language { ... }` syntax. The operational, storage, and configuration parity limits are also documented below; this port does not claim complete feature parity.
 
 ## Requirements and installation
 
-The supported target is Linux with a C++17 compiler, CMake 3.16 or newer, OpenSSL 3, POSIX threads, and `curl` for Telegram HTTP requests. No Go, Rust, Lua, `.lz` source, Makefile, or local API JSON snapshot is required by this repository.
+The supported target is Linux with a C++17 compiler, CMake 3.16 or newer, OpenSSL 3, POSIX threads, and `curl` for Telegram HTTP requests.
 
 ```sh
 git clone https://github.com/ll-tg/ll-cpp.git
@@ -32,7 +32,7 @@ Use `--help` for launcher options. `--validate` fetches and validates the live A
 
 `load_config` reads TOML and applies `TELEGRAM_BOT_TOKEN` last. The template is config.toml.example. Supported settings include token, webhook or polling mode, listen address, webhook path and secret, metrics path, durable spool and dead-letter paths, queue capacity, worker count, retry count, polling timeout, upload root, live schema URL, TLS/mTLS certificate paths, and client verification.
 
-The default schema URL is `https://raw.githubusercontent.com/ll-tg/api/main/api.min.json`. `Schema::fetch` retrieves and validates that catalog at runtime; no local JSON snapshot is used. Startup fails with a diagnostic if the catalog cannot be fetched or parsed.
+`Schema::fetch` retrieves and validates that catalog at runtime; no local JSON snapshot is used. Startup fails with a diagnostic if the catalog cannot be fetched or parsed.
 
 Webhook mode exposes health, readiness, metrics, and the configured webhook endpoint. It validates the secret header, content length, JSON update shape, duplicate queue entries, and queue capacity. Polling mode calls `getUpdates`, advances the offset only for accepted updates, and uses the same durable queue and worker pool. Failed updates are retried up to `max_retries`; exhausted updates are written to the dead-letter file. Queue frames are fsynced and replayed on restart.
 
@@ -76,14 +76,14 @@ Malformed routes, duplicate routes, legacy separators, `event:` prefixes, method
 
 ## Intentional exclusion and known parity limits
 
-The C++ port intentionally rejects lazygram native language blocks and their language-target references:
+The C++ runner intentionally rejects embedded foreign-language blocks and their language-target references:
 
 ```text
 @language name { ... }
 /buy lua:purchase
 ```
 
-They fail with `native @language blocks are not supported by the C++ runner` or `foreign-language references are not supported by the C++ runner`. Lua policy files, Go/Rust runners, and lazygram's language-process isolation are not part of the C++-only product. The native policy hook is not a Lua-policy engine: transform/route hooks, principal/capability ACL integration, shared cluster quotas, and the reference outbound request-rate controls are still absent. Other verified differences remain: the C++ durable queue is single-process rather than cluster-coordinated; injected `Storage` exposes get/put/erase/close and has runtime ownership/lifecycle integration, but does not back queue or application persistence; and the C++ configuration/runtime does not implement lazygram's cluster leases/shared queues, polling offset/limit settings, or TLS certificate auto-reload. See the CONFORMANCE-MATRIX.md for the scoped comparison. These omissions are not covered by the language-block exclusion and mean the ports are not fully equivalent.
+They fail with `native @language blocks are not supported by the C++ runner` or `foreign-language references are not supported by the C++ runner`. Lua policy files and foreign-language runners are outside this C++-only implementation. The native policy hook does not provide transform/route policy hooks, principal/capability ACL integration, shared cluster quotas, or distributed outbound request pacing. Other limitations remain: the durable queue is single-process rather than cluster-coordinated; injected `Storage` exposes get/put/erase/close and has runtime ownership/lifecycle integration, but does not back queue or application persistence; configuration/runtime support for cluster leases/shared queues, polling offset/limit settings, and TLS certificate auto-reload is absent. See the CONFORMANCE-MATRIX.md for the scoped implementation inventory.
 
 ## Tests and audits
 
@@ -93,7 +93,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -Ilib -fsyntax-only src/dsl.cpp src/llcpp.cpp src/launcher/main.cpp
-find . -path './.git' -prune -o -path './build' -prune -o \( -name '*.go' -o -name '*.rs' -o -name '*.lua' -o -name '*.py' -o -name '*.js' -o -name '*.ts' -o -name '*.lz' -o -name 'Makefile' \) -print
+find . -path './.git' -prune -o -path './build' -prune -o \( -name '*.go' -o -name '*.rs' -o -name '*.lua' -o -name '*.py' -o -name '*.js' -o -name '*.ts' -o -name 'Makefile' \) -print
 ```
 
 The permanent test executable covers shortest syntax and invalid forms, language-block rejection, aliases, API required-field and range validation, one-pass placeholders, dispatch, queue persistence, webhook JSON validation, configuration, and live schema fetching. See Shortest-Syntax.md, API.md, CONFORMANCE-MATRIX.md, and SECURITY-DEPLOYMENT.md.
