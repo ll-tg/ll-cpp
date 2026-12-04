@@ -17,6 +17,7 @@
 #include <utility>
 #include <regex>
 #include <memory>
+#include <stdexcept>
 
 namespace llcpp {
 
@@ -33,7 +34,12 @@ struct Config {
   std::size_t queue_capacity = 1024;
   std::size_t workers = 9;
   unsigned max_retries = 8;
+  unsigned retry_base_seconds = 1;
   unsigned polling_timeout_seconds = 25;
+  unsigned polling_limit = 100;
+  std::string polling_offset_path;
+  bool polling_clear_webhook = false;
+  unsigned api_rate_limit_per_second = 30;
   bool tls = false;
   bool mtls = false;
   std::string cert;
@@ -45,8 +51,9 @@ struct Config {
 };
 
 struct Metrics {
-  std::atomic<std::uint64_t> enqueued{0}, processed{0}, failed{0}, rejected{0}, retried{0};
-  std::atomic<std::uint64_t> webhook_requests{0}, polling_requests{0};
+  std::atomic<std::uint64_t> enqueued{0}, processed{0}, failed{0}, rejected{0}, retried{0}, dead_letters{0};
+  std::atomic<std::uint64_t> webhook_accepted{0}, webhook_rejected{0}, policy_rejected{0};
+  std::atomic<std::uint64_t> webhook_requests{0}, polling_requests{0}, polling_errors{0};
 };
 
 struct Update { std::int64_t id = 0; std::string payload; unsigned attempts = 0; };
@@ -246,6 +253,20 @@ struct MediaItem { std::string type, media, caption; };
 
 class Api {
  public:
+  class Error : public std::runtime_error {
+   public:
+    Error(std::string method, int code, std::int64_t retry_after,
+          std::int64_t migrate_to_chat_id, std::string description);
+    const std::string& method() const noexcept { return method_; }
+    int error_code() const noexcept { return error_code_; }
+    std::int64_t retry_after() const noexcept { return retry_after_; }
+    std::int64_t migrate_to_chat_id() const noexcept { return migrate_to_chat_id_; }
+   private:
+    std::string method_;
+    int error_code_;
+    std::int64_t retry_after_;
+    std::int64_t migrate_to_chat_id_;
+  };
   explicit Api(const Config& config, ApiTransport transport = {});
   std::string call(const std::string& method, const std::string& form = {}) const;
   static void validate_method_params(const std::string& method, const std::map<std::string, std::string>& params);
@@ -269,9 +290,15 @@ class Api {
   std::string edit_text(const std::string& text, std::int64_t message_id, const std::string& chat_id, const MessageOptions& options = {}) const;
   static std::string canonical_method(const std::string& method);
   void set_transport(ApiTransport transport);
+  // Clears only this client's observed getUpdates/setWebhook mode; it does not
+  // change Telegram's remote webhook or polling configuration.
+  void reset_update_mode();
  private:
   const Config* config_;
   ApiTransport transport_;
+  mutable std::mutex state_mutex_;
+  mutable std::chrono::steady_clock::time_point last_call_{};
+  mutable unsigned update_mode_ = 0; // 0 unset, 1 polling, 2 webhook
 };
 
 class Context {
@@ -343,6 +370,8 @@ class Runtime {
   void worker();
   void polling_loop();
   void lease_loop();
+  bool load_polling_offset(std::int64_t* offset, std::string* error) const;
+  bool save_polling_offset(std::int64_t offset) const;
   Config config_;
   Schema schema_;
   DurableQueue queue_;
@@ -359,10 +388,12 @@ class Runtime {
   std::atomic<bool> poller_lease_held_{false};
   std::mutex lease_wait_mutex_;
   std::condition_variable lease_wait_cv_;
+  std::int64_t polling_offset_ = 0;
   PolicyHook policy_hook_;
   PolicyRateLimiter policy_rate_limiter_;
   std::atomic<bool> running_{false};
   std::atomic<bool> ready_{false};
+  std::chrono::steady_clock::time_point started_at_{};
   Metrics metrics_;
   mutable std::mutex handler_mutex_;
 };

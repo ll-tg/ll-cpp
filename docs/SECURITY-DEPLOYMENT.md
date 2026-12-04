@@ -4,7 +4,7 @@ Keep bot tokens, webhook secrets, private keys, and CA files outside source cont
 
 Enable TLS with `tls = true`, `cert`, and `key`. Enable mutual TLS with `mtls = true` and `ca`; `verify_client = true` requires client verification without requiring a client certificate when mTLS is false. TLS is restricted to TLS 1.2 or newer.
 
-Set `upload_root` for local multipart media. The runtime rejects absolute paths, `..` traversal, symlink escapes, missing or non-regular files, and files over 16 MiB. Queue spool and dead-letter paths should be on a filesystem writable only by the bot account. Queue frames are fsynced and replayed; exhausted retries go to the dead-letter file.
+Set `upload_root` for local multipart media. The runtime rejects absolute paths, `..` traversal, symlink escapes, missing or non-regular files, and files over 16 MiB. Queue spool, dead-letter, and optional `polling_offset_path` files should be on a filesystem writable only by the bot account. Polling offset files are opened without following a final symlink, checksummed, atomically replaced, and fsynced with their parent directory. Queue frames are fsynced and replayed; handler retries use bounded exponential delay and exhausted retries go to the dead-letter file. Telegram `retry_after`/migration values are surfaced through `Api::Error` but are not retried automatically.
 
 The bundled listener is a deterministic single-process POSIX listener. Put it behind a production reverse proxy or system service when internet-facing. The C++ runner does not execute embedded Go/Rust/Lua blocks or provision their dependencies.
 

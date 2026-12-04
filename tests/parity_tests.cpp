@@ -118,14 +118,108 @@ void test_api_transport_and_validation() {
   }
 
   llcpp::Api failing(config, [](const std::string&, const std::string&) {
-    return R"({"ok":false,"error_code":400,"description":"Bad Request: chat not found"})";
+    return R"({"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":17,"migrate_to_chat_id":-100123}})";
   });
   try {
     (void)failing.send_text("123", "hello");
     assert(false && "Telegram ok=false response should fail");
-  } catch (const std::runtime_error& error) {
-    assert(std::string(error.what()).find("chat not found") != std::string::npos);
+  } catch (const llcpp::Api::Error& error) {
+    assert(error.method() == "sendMessage");
+    assert(error.error_code() == 429);
+    assert(error.retry_after() == 17);
+    assert(error.migrate_to_chat_id() == -100123);
+    assert(std::string(error.what()).find("Too Many Requests") != std::string::npos);
   }
+}
+
+void test_polling_offset_validation_and_config() {
+  const auto root = std::filesystem::temp_directory_path() / "llcpp-polling-offset";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+  const auto config_path = root / "config.toml";
+  const auto offset_path = root / "offset.bin";
+  {
+    std::ofstream config_file(config_path);
+    config_file << "mode = \"polling\"\n"
+                   "polling_limit = 17\n"
+                   "spool_path = \"" << (root / "updates.spool").string() << "\"\n"
+                   "polling_timeout_seconds = 25\n"
+                   "retry_base_seconds = 2\n"
+                   "api_rate_limit_per_second = 0\n"
+                   "polling_clear_webhook = true\n"
+                << "polling_offset_path = \"" << offset_path.string() << "\"\n";
+  }
+  auto config = llcpp::load_config(config_path.string());
+  assert(config.mode == "polling");
+  assert(config.polling_limit == 17);
+  assert(config.polling_offset_path == offset_path.string());
+  assert(config.polling_timeout_seconds == 25);
+  assert(config.retry_base_seconds == 2);
+  assert(config.api_rate_limit_per_second == 0);
+  assert(config.polling_clear_webhook);
+  { std::ofstream bad(offset_path, std::ios::binary); bad << "not-an-offset"; }
+  llcpp::Runtime runtime(config);
+  std::string error;
+  assert(!runtime.start([](const llcpp::Update&) { return true; }, &error));
+  assert(error == "invalid polling offset file");
+  {
+    std::string corrupt(20, '\0');
+    corrupt.replace(0, 4, "LGO1");
+    std::ofstream bad(offset_path, std::ios::binary | std::ios::trunc);
+    bad.write(corrupt.data(), static_cast<std::streamsize>(corrupt.size()));
+  }
+  llcpp::Runtime checksum_runtime(config);
+  error.clear();
+  assert(!checksum_runtime.start([](const llcpp::Update&) { return true; }, &error));
+  assert(error == "polling offset checksum mismatch");
+  const auto outside = root / "outside.bin";
+  { std::ofstream target(outside); target << "not trusted"; }
+  std::filesystem::remove(offset_path);
+  std::filesystem::create_symlink(outside, offset_path);
+  llcpp::Runtime symlink_runtime(config);
+  error.clear();
+  assert(!symlink_runtime.start([](const llcpp::Update&) { return true; }, &error));
+  assert(error == "cannot read polling offset file");
+  std::filesystem::remove_all(root);
+}
+
+void test_api_update_mode_guard() {
+  llcpp::Config config;
+  config.api_rate_limit_per_second = 0;
+  unsigned calls = 0;
+  llcpp::Api api(config, [&](const std::string&, const std::string&) {
+    ++calls;
+    return R"({"ok":true,"result":true})";
+  });
+  api.call("getUpdates");
+  try {
+    api.call("setWebhook", "url=https%3A%2F%2Fexample.test%2Fhook");
+    assert(false && "polling and webhook modes must not overlap");
+  } catch (const std::logic_error& error) {
+    assert(std::string(error.what()).find("after polling") != std::string::npos);
+  }
+  api.call("deleteWebhook");
+  api.call("setWebhook", "url=https%3A%2F%2Fexample.test%2Fhook");
+  try {
+    api.call("getUpdates");
+    assert(false && "getUpdates must be blocked while webhook is active");
+  } catch (const std::logic_error& error) {
+    assert(std::string(error.what()).find("webhook is active") != std::string::npos);
+  }
+  api.reset_update_mode();
+  api.call("getUpdates");
+  assert(calls == 4);
+
+  llcpp::Config paced_config;
+  paced_config.api_rate_limit_per_second = 40;
+  llcpp::Api paced(paced_config, [](const std::string&, const std::string&) {
+    return R"({"ok":true,"result":true})";
+  });
+  const auto before = std::chrono::steady_clock::now();
+  paced.call("getMe");
+  paced.call("getMe");
+  const auto elapsed = std::chrono::steady_clock::now() - before;
+  assert(elapsed >= std::chrono::milliseconds(20));
 }
 
 void test_dispatch_and_one_pass_expansion() {
@@ -600,6 +694,8 @@ int main() {
   test_webhook_update_id_admission();
   test_dsl_compilation();
   test_api_transport_and_validation();
+  test_polling_offset_validation_and_config();
+  test_api_update_mode_guard();
   test_dispatch_and_one_pass_expansion();
   test_case_insensitive_shortest_modifiers();
   test_schema_and_durable_queue();

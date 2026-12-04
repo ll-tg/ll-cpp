@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <algorithm>
 #include <filesystem>
 #include <chrono>
@@ -161,6 +162,13 @@ std::vector<std::string> json_updates(const std::string& body){std::vector<std::
 }
 
 bool valid_webhook_update(const std::string& payload){return JsonValidator(payload).update();}
+
+Api::Error::Error(std::string method, int code, std::int64_t retry_after,
+                  std::int64_t migrate_to_chat_id, std::string description)
+    : std::runtime_error("Telegram " + method + " failed: " + description +
+                         " (code=" + std::to_string(code) + ")"),
+      method_(std::move(method)), error_code_(code), retry_after_(retry_after),
+      migrate_to_chat_id_(migrate_to_chat_id) {}
 
 Api::Api(const Config& c,ApiTransport t):config_(&c),transport_(std::move(t)){}
 std::string Api::canonical_method(const std::string& method){if(method=="poll")return "getUpdates";if(method=="webhook")return "setWebhook";if(method=="unwebhook")return "deleteWebhook";if(method=="kickChatMember")return "banChatMember";if(method=="getChatMembersCount")return "getChatMemberCount";std::string o;bool upper=false;for(char c:method){if(c=='_'||c=='-'){upper=true;continue;}o+=upper?char(std::toupper(static_cast<unsigned char>(c))):c;upper=false;}return o;}
@@ -324,11 +332,37 @@ std::string Api::call(const std::string& method, const std::string& form) const 
     }
   }
 
+  {
+    std::unique_lock<std::mutex> lock(state_mutex_);
+    if(c=="getUpdates"&&update_mode_==2)throw std::logic_error("Telegram getUpdates cannot be used while a webhook is active; call deleteWebhook first");
+    if(c=="setWebhook"&&update_mode_==1)throw std::logic_error("Telegram setWebhook cannot be used after polling on this client; deleteWebhook or reset the client mode first");
+    if(config_->api_rate_limit_per_second>0){
+      const auto interval=std::chrono::nanoseconds(1000000000ULL/config_->api_rate_limit_per_second);
+      const auto now=std::chrono::steady_clock::now();
+      if(last_call_!=std::chrono::steady_clock::time_point{}&&now-last_call_<interval)
+        std::this_thread::sleep_for(interval-(now-last_call_));
+      last_call_=std::chrono::steady_clock::now();
+    }
+  }
   const auto response = transport_ ? transport_(c, normalized) : telegram_request(*config_, c, normalized);
   if (json_top_level_value(response, "ok") == "false") {
     auto description = json_string(response, "description");
     if (description.empty()) description = "Telegram API returned ok=false";
-    throw std::runtime_error("Telegram " + c + " failed: " + description);
+    auto integer = [](const std::string& raw) -> std::int64_t {
+      try { std::size_t used = 0; const auto value = std::stoll(raw, &used); return used == raw.size() ? value : 0; }
+      catch (...) { return 0; }
+    };
+    const auto parameters = json_top_level_value(response, "parameters");
+    throw Error(c, static_cast<int>(integer(json_top_level_value(response, "error_code"))),
+                integer(json_top_level_value(parameters, "retry_after")),
+                integer(json_top_level_value(parameters, "migrate_to_chat_id")),
+                std::move(description));
+  }
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if(c=="getUpdates")update_mode_=1;
+    else if(c=="setWebhook")update_mode_=2;
+    else if(c=="deleteWebhook")update_mode_=0;
   }
   return response;
 }
@@ -348,6 +382,7 @@ std::string Api::send_album(const std::string& id,const std::vector<MediaItem>& 
 std::string Api::edit_text(const std::string& text,const std::string& chat,std::int64_t mid,const MessageOptions& o)const{return call("editMessageText",add_options(form_field("text",text)+"&"+form_field("chat_id",chat)+"&message_id="+std::to_string(mid),o));}
 std::string Api::edit_text(const std::string& text,std::int64_t mid,const std::string& chat,const MessageOptions& o)const{return edit_text(text,chat,mid,o);}
 void Api::set_transport(ApiTransport t){transport_=std::move(t);}
+void Api::reset_update_mode(){std::lock_guard<std::mutex> lock(state_mutex_);update_mode_=0;}
 Context::Context(const Update& u,Api& a,std::string id,const Schema* schema):update_(u),api_(a),text_(update_text(u.payload)),chat_id_(id.empty()?extract_chat_id(u.payload):std::move(id)),schema_(schema){if(text_.empty()&&!message_update_type(update_type(u.payload)))text_=event_payload(u.payload);}
 std::string Context::reply(const std::string& text)const{auto id=placeholder("message_id");auto form=form_field("chat_id",chat_id_)+"&"+form_field("text",expand(text));if(!id.empty())form+="&"+form_field("reply_parameters","{\"message_id\":"+id+"}");return api_.call("sendMessage",form);}
 std::string Context::send(const std::string& text)const{return api_.send(chat_id_,text);}
@@ -677,11 +712,77 @@ bool PolicyRateLimiter::allow(const PolicyDecision& decision){
 
 Runtime::Runtime(Config c,std::shared_ptr<Storage> storage):config_(std::move(c)),queue_(config_.queue_capacity,config_.spool_path,config_.dead_letter_path),storage_(std::move(storage)){config_.workers=std::clamp<std::size_t>(config_.workers,1,9);}
 Runtime::~Runtime(){stop();}
+bool Runtime::load_polling_offset(std::int64_t* offset,std::string* error)const{
+  if(!offset){if(error)*error="polling offset output is null";return false;}
+  *offset=0;
+  if(config_.polling_offset_path.empty())return true;
+  const int fd=::open(config_.polling_offset_path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  if(fd<0){if(errno==ENOENT)return true;if(error)*error="cannot read polling offset file";return false;}
+  struct stat info{};
+  if(::fstat(fd,&info)!=0||!S_ISREG(info.st_mode)||info.st_size!=20){::close(fd);if(error)*error="invalid polling offset file";return false;}
+  std::string data(20,'\0');std::size_t read_count=0;
+  while(read_count<data.size()){
+    const auto n=::read(fd,&data[read_count],data.size()-read_count);
+    if(n<0&&errno==EINTR)continue;
+    if(n<=0){::close(fd);if(error)*error="invalid polling offset file";return false;}
+    read_count+=static_cast<std::size_t>(n);
+  }
+  ::close(fd);
+  if(data.compare(0,4,"LGO1")!=0){if(error)*error="invalid polling offset file";return false;}
+  auto u32=[&](std::size_t at){std::uint32_t v=0;for(std::size_t i=0;i<4;++i)v=(v<<8)|static_cast<unsigned char>(data[at+i]);return v;};
+  std::uint32_t crc=0xffffffffU;
+  for(std::size_t i=0;i<12;++i){crc^=static_cast<unsigned char>(data[i]);for(int bit=0;bit<8;++bit)crc=(crc>>1)^(0xedb88320U&static_cast<std::uint32_t>(-static_cast<std::int32_t>(crc&1U)));}
+  crc=~crc;
+  if(crc!=u32(12)){if(error)*error="polling offset checksum mismatch";return false;}
+  std::uint64_t value=0;for(std::size_t i=4;i<12;++i)value=(value<<8)|static_cast<unsigned char>(data[i]);
+  if(value>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())){if(error)*error="polling offset is outside signed integer range";return false;}
+  *offset=static_cast<std::int64_t>(value);if(error)error->clear();return true;
+}
+bool Runtime::save_polling_offset(std::int64_t offset)const{
+  if(config_.polling_offset_path.empty())return true;
+  if(offset<0)return false;
+  namespace fs=std::filesystem;
+  const fs::path path(config_.polling_offset_path);
+  std::error_code ec;
+  if(!path.parent_path().empty())fs::create_directories(path.parent_path(),ec);
+  if(ec)return false;
+  std::string data(20,'\0');data.replace(0,4,"LGO1");const auto value=static_cast<std::uint64_t>(offset);
+  for(std::size_t i=0;i<8;++i)data[4+i]=static_cast<char>(value>>(56-8*i));
+  std::uint32_t crc=0xffffffffU;
+  for(std::size_t i=0;i<12;++i){crc^=static_cast<unsigned char>(data[i]);for(int bit=0;bit<8;++bit)crc=(crc>>1)^(0xedb88320U&static_cast<std::uint32_t>(-static_cast<std::int32_t>(crc&1U)));}
+  crc=~crc;
+  for(std::size_t i=0;i<4;++i)data[12+i]=static_cast<char>(crc>>(24-8*i));
+  const std::string temporary=config_.polling_offset_path+".tmp."+std::to_string(::getpid());
+  const int fd=::open(temporary.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+  if(fd<0)return false;
+  std::size_t written=0;bool ok=true;
+  while(written<data.size()){
+    const auto n=::write(fd,data.data()+written,data.size()-written);
+    if(n<0&&errno==EINTR)continue;
+    if(n<=0){ok=false;break;}
+    written+=static_cast<std::size_t>(n);
+  }
+  if(ok&&::fsync(fd)!=0)ok=false;
+  if(::close(fd)!=0)ok=false;
+  if(ok&&::rename(temporary.c_str(),config_.polling_offset_path.c_str())!=0)ok=false;
+  if(!ok){(void)::unlink(temporary.c_str());return false;}
+  const auto parent=path.parent_path().empty()?fs::path("."):path.parent_path();
+  const int dirfd=::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+  if(dirfd<0)return false;
+  const bool synced=::fsync(dirfd)==0;
+  ::close(dirfd);
+  return synced;
+}
 bool Runtime::start(Handler h,std::string* error){
   if(storage_&&storage_closed_.load()){if(error)*error="storage is already closed";return false;}
   if(running_.exchange(true))return false;
   if(config_.mode!="webhook"&&config_.mode!="polling"){if(error)*error="mode must be webhook or polling";running_=false;return false;}
   if(config_.webhook_path.empty()||config_.webhook_path.front()!='/'){if(error)*error="webhook_path must start with /";running_=false;return false;}
+  if(config_.mode=="polling"){
+    if(!config_.polling_offset_path.empty()&&config_.spool_path.empty()){if(error)*error="polling_offset_path requires durable spool_path";running_=false;return false;}
+    if(config_.polling_limit==0||config_.polling_limit>100||config_.polling_timeout_seconds>60){if(error)*error="polling_limit must be 1..100 and polling_timeout_seconds must be at most 60";running_=false;return false;}
+    if(!load_polling_offset(&polling_offset_,error)){running_=false;return false;}
+  }
   {std::lock_guard<std::mutex>l(handler_mutex_);handler_=std::move(h);}
   const bool leased_poller=config_.mode=="polling"&&static_cast<bool>(poller_lease_);
   if(leased_poller&&poller_lease_->ttl()<=std::chrono::seconds(45)){
@@ -698,24 +799,90 @@ bool Runtime::start(Handler h,std::string* error){
     running_=false;return false;
   }
   queue_.resume();
+  started_at_=std::chrono::steady_clock::now();
   for(std::size_t i=0;i<config_.workers;++i)workers_.emplace_back(&Runtime::worker,this);
   if(leased_poller)lease_thread_=std::thread(&Runtime::lease_loop,this);
   if(config_.mode=="polling")polling_thread_=std::thread(&Runtime::polling_loop,this);
   ready_=true;return true;
 }
-void Runtime::worker(){while(running_){Update u;if(!queue_.pop(&u))break;Middleware middleware;Handler h;AuditHook audit;{std::lock_guard<std::mutex>l(handler_mutex_);middleware=middleware_;h=handler_;audit=audit_hook_;}bool allowed=true;try{allowed=!middleware||middleware(u);}catch(...){allowed=false;}if(!allowed){if(audit)audit(u,"rejected");metrics_.rejected++;queue_.ack(u);continue;}bool ok=false;try{ok=h&&h(u);}catch(...){ok=false;}if(ok&&queue_.ack(u)){if(audit)audit(u,"processed");metrics_.processed++;}else{metrics_.failed++;queue_.fail(u,config_.max_retries);if(u.attempts<=config_.max_retries)metrics_.retried++;if(audit)audit(u,u.attempts<=config_.max_retries?"retry":"dead-letter");}}}
+void Runtime::worker(){
+  while(running_){
+    Update update;
+    if(!queue_.pop(&update))break;
+    Middleware middleware;Handler handler;AuditHook audit;
+    {std::lock_guard<std::mutex> lock(handler_mutex_);middleware=middleware_;handler=handler_;audit=audit_hook_;}
+    bool allowed=true;
+    try{allowed=!middleware||middleware(update);}catch(...){allowed=false;}
+    if(!allowed){
+      if(queue_.ack(update)){metrics_.rejected++;if(audit)try{audit(update,"rejected");}catch(...){}}
+      continue;
+    }
+    bool succeeded=false;
+    try{succeeded=handler&&handler(update);}catch(...){succeeded=false;}
+    if(succeeded&&queue_.ack(update)){
+      metrics_.processed++;
+      if(audit)try{audit(update,"processed");}catch(...){}
+      continue;
+    }
+    metrics_.failed++;
+    const unsigned next_attempt=update.attempts+1;
+    const bool retry=next_attempt<=config_.max_retries;
+    if(retry&&config_.retry_base_seconds>0){
+      const unsigned shift=std::min<unsigned>(update.attempts,6);
+      const auto seconds=std::min<std::uint64_t>(static_cast<std::uint64_t>(config_.retry_base_seconds)*(1ULL<<shift),60);
+      const auto delay=std::chrono::seconds(seconds);
+      std::unique_lock<std::mutex> wait_lock(lease_wait_mutex_);
+      if(lease_wait_cv_.wait_for(wait_lock,delay,[this]{return !running_.load();}))break;
+    }
+    queue_.fail(update,config_.max_retries);
+    if(retry){metrics_.retried++;if(audit)try{audit(update,"retry");}catch(...){}}
+    else{metrics_.dead_letters++;if(audit)try{audit(update,"dead-letter");}catch(...){}}
+  }
+}
 void Runtime::polling_loop(){
-  std::int64_t offset=0;
+  unsigned backoff_seconds=1;
+  bool webhook_cleared=!config_.polling_clear_webhook;
   while(running_){
     if(poller_lease_&&(!poller_lease_held_.load()||!poller_lease_->valid())){
       poller_lease_held_=false;
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      std::unique_lock<std::mutex> wait_lock(lease_wait_mutex_);
+      lease_wait_cv_.wait_for(wait_lock,std::chrono::milliseconds(100),[this]{return !running_.load();});
       continue;
     }
     metrics_.polling_requests++;
-    auto body=telegram_request(Config(config_),"getUpdates","offset="+std::to_string(offset)+"&timeout="+std::to_string(config_.polling_timeout_seconds));
-    for(auto&p:json_updates(body)){auto id=json_string(p,"update_id");try{auto parsed=static_cast<std::int64_t>(std::stoll(id));if(parsed<offset)continue;if(!enqueue({parsed,p}))break;offset=parsed+1;}catch(...){ }}
-    for(unsigned i=0;i<config_.polling_timeout_seconds*10&&running_;++i)std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    try{
+      if(!webhook_cleared){
+        const auto cleared=telegram_request(Config(config_),"deleteWebhook","drop_pending_updates=false");
+        if(json_top_level_value(cleared,"ok")!="true")throw std::runtime_error("Telegram deleteWebhook failed before polling");
+        webhook_cleared=true;
+      }
+      const auto limit=std::clamp<unsigned>(config_.polling_limit,1,100);
+      auto body=telegram_request(Config(config_),"getUpdates","offset="+std::to_string(polling_offset_)+"&limit="+std::to_string(limit)+"&timeout="+std::to_string(config_.polling_timeout_seconds));
+      if(json_top_level_value(body,"ok")!="true"){
+        auto description=json_string(body,"description");
+        throw std::runtime_error(description.empty()?"Telegram getUpdates returned an invalid response":description);
+      }
+      for(const auto& payload:json_updates(body)){
+        const auto raw_id=json_string(payload,"update_id");
+        std::int64_t id=0;
+        try{std::size_t used=0;id=std::stoll(raw_id,&used);if(used!=raw_id.size()||id<0)continue;}catch(...){continue;}
+        if(id<polling_offset_)continue;
+        if(!enqueue({id,payload}))break;
+        const auto next=id+1;
+        if(!save_polling_offset(next))throw std::runtime_error("could not persist polling offset");
+        polling_offset_=next;
+      }
+      backoff_seconds=1;
+      if(config_.polling_timeout_seconds==0){
+        std::unique_lock<std::mutex> wait_lock(lease_wait_mutex_);
+        lease_wait_cv_.wait_for(wait_lock,std::chrono::milliseconds(100),[this]{return !running_.load();});
+      }
+    }catch(...){
+      metrics_.polling_errors++;
+      std::unique_lock<std::mutex> wait_lock(lease_wait_mutex_);
+      lease_wait_cv_.wait_for(wait_lock,std::chrono::seconds(backoff_seconds),[this]{return !running_.load();});
+      backoff_seconds=std::min<unsigned>(backoff_seconds*2,30);
+    }
   }
 }
 void Runtime::lease_loop(){
@@ -749,7 +916,7 @@ bool Runtime::set_poller_lease(std::shared_ptr<LeaseCoordinator> lease){
   poller_lease_held_=false;
   return true;
 }
-bool Runtime::enqueue(Update u){PolicyHook policy;AuditHook audit;{std::lock_guard<std::mutex>l(handler_mutex_);policy=policy_hook_;audit=audit_hook_;}if(policy){bool allowed=false;try{allowed=policy_rate_limiter_.allow(policy(u));}catch(...){allowed=false;}if(!allowed){metrics_.rejected++;if(audit){try{audit(u,"rejected");}catch(...){}}return false;}}if(!queue_.push(std::move(u))){metrics_.rejected++;return false;}metrics_.enqueued++;return true;}
+bool Runtime::enqueue(Update u){PolicyHook policy;AuditHook audit;{std::lock_guard<std::mutex>l(handler_mutex_);policy=policy_hook_;audit=audit_hook_;}if(policy){bool allowed=false;try{allowed=policy_rate_limiter_.allow(policy(u));}catch(...){allowed=false;}if(!allowed){metrics_.rejected++;metrics_.policy_rejected++;if(audit){try{audit(u,"rejected");}catch(...){}}return false;}}if(!queue_.push(std::move(u))){metrics_.rejected++;return false;}metrics_.enqueued++;return true;}
 void Runtime::set_middleware(Middleware middleware){std::lock_guard<std::mutex>l(handler_mutex_);middleware_=std::move(middleware);}
 void Runtime::set_audit_hook(AuditHook hook){std::lock_guard<std::mutex>l(handler_mutex_);audit_hook_=std::move(hook);}
 void Runtime::set_policy_hook(PolicyHook hook){std::lock_guard<std::mutex>l(handler_mutex_);policy_hook_=std::move(hook);}
@@ -757,7 +924,26 @@ void Runtime::set_policy_bucket(const std::string& name,std::uint64_t capacity,d
 void Runtime::set_policy_clock(PolicyRateLimiter::Clock clock){policy_rate_limiter_.set_clock(std::move(clock));}
 std::string Runtime::health()const{return running_?"ok":"stopped";}
 std::string Runtime::readiness()const{return ready_?"ready":"not-ready";}
-std::string Runtime::metrics()const{std::ostringstream o;o<<"llcpp_queue_depth "<<queue_.size()<<"\nllcpp_enqueued_total "<<metrics_.enqueued.load()<<"\nllcpp_processed_total "<<metrics_.processed.load()<<"\nllcpp_failed_total "<<metrics_.failed.load()<<"\nllcpp_rejected_total "<<metrics_.rejected.load()<<"\nllcpp_retried_total "<<metrics_.retried.load()<<"\nllcpp_webhook_requests_total "<<metrics_.webhook_requests.load()<<"\nllcpp_polling_requests_total "<<metrics_.polling_requests.load()<<"\n";return o.str();}
+std::string Runtime::metrics()const{
+  const auto uptime=started_at_==std::chrono::steady_clock::time_point{}?0.0:std::chrono::duration<double>(std::chrono::steady_clock::now()-started_at_).count();
+  std::ostringstream out;
+  out<<"# TYPE llcpp_queue_depth gauge\nllcpp_queue_depth "<<queue_.size()<<"\n"
+     <<"# TYPE llcpp_ready gauge\nllcpp_ready "<<(ready_.load()?1:0)<<"\n"
+     <<"# TYPE llcpp_uptime_seconds gauge\nllcpp_uptime_seconds "<<uptime<<"\n"
+     <<"# TYPE llcpp_enqueued_total counter\nllcpp_enqueued_total "<<metrics_.enqueued.load()<<"\n"
+     <<"# TYPE llcpp_processed_total counter\nllcpp_processed_total "<<metrics_.processed.load()<<"\n"
+     <<"# TYPE llcpp_failed_total counter\nllcpp_failed_total "<<metrics_.failed.load()<<"\n"
+     <<"# TYPE llcpp_rejected_total counter\nllcpp_rejected_total "<<metrics_.rejected.load()<<"\n"
+     <<"# TYPE llcpp_retried_total counter\nllcpp_retried_total "<<metrics_.retried.load()<<"\n"
+     <<"# TYPE llcpp_dead_letters_total counter\nllcpp_dead_letters_total "<<metrics_.dead_letters.load()<<"\n"
+     <<"# TYPE llcpp_webhook_requests_total counter\nllcpp_webhook_requests_total "<<metrics_.webhook_requests.load()<<"\n"
+     <<"# TYPE llcpp_webhook_accepted_total counter\nllcpp_webhook_accepted_total "<<metrics_.webhook_accepted.load()<<"\n"
+     <<"# TYPE llcpp_webhook_rejected_total counter\nllcpp_webhook_rejected_total "<<metrics_.webhook_rejected.load()<<"\n"
+     <<"# TYPE llcpp_polling_requests_total counter\nllcpp_polling_requests_total "<<metrics_.polling_requests.load()<<"\n"
+     <<"# TYPE llcpp_polling_errors_total counter\nllcpp_polling_errors_total "<<metrics_.polling_errors.load()<<"\n"
+     <<"# TYPE llcpp_policy_rejected_total counter\nllcpp_policy_rejected_total "<<metrics_.policy_rejected.load()<<"\n";
+  return out.str();
+}
 bool Runtime::reload(Handler h){std::lock_guard<std::mutex>l(handler_mutex_);handler_=std::move(h);return true;}
 Bot::Bot(Config c):config_(std::move(c)),runtime_(config_),api_(config_){} Bot::~Bot(){stop();}
 bool Bot::every(std::chrono::milliseconds interval, IntervalScheduler::Callback callback){return scheduler_.add(interval,std::move(callback));}
@@ -790,17 +976,19 @@ Config load_config(const std::string& path) {
     str("token",c.token,{"telegram.token"}); str("mode",c.mode,{"telegram.mode"}); str("listen",c.listen);
     str("webhook_path",c.webhook_path,{"telegram.webhook_path"}); str("webhook_secret",c.webhook_secret,{"security.webhook_secret"}); str("metrics_path",c.metrics_path,{"runtime.metrics_path"});
     str("spool_path",c.spool_path,{"queue_spool_path","runtime.spool_path"}); str("dead_letter_path",c.dead_letter_path,{"runtime.dead_letter_path"}); str("upload_root",c.upload_root,{"security.upload_root"});
+    str("polling_offset_path",c.polling_offset_path,{"telegram.polling_offset_path"});
     str("schema_url",c.schema_url,{"telegram.schema_url"}); str("cert",c.cert,{"security.cert"}); str("key",c.key,{"security.key"}); str("ca",c.ca,{"security.ca","security.CA"});
     size("queue_capacity",c.queue_capacity); size("workers",c.workers);
-    uint("max_retries",c.max_retries,{"runtime.max_retries"}); uint("polling_timeout_seconds",c.polling_timeout_seconds,{"telegram.polling_timeout_seconds"});
+    uint("max_retries",c.max_retries,{"runtime.max_retries"}); uint("retry_base_seconds",c.retry_base_seconds,{"runtime.retry_base_seconds"}); uint("polling_timeout_seconds",c.polling_timeout_seconds,{"telegram.polling_timeout_seconds"}); uint("polling_limit",c.polling_limit,{"telegram.polling_limit"}); uint("api_rate_limit_per_second",c.api_rate_limit_per_second,{"telegram.api_rate_limit_per_second"});
     boolean("tls",c.tls,{"security.tls"}); boolean("mtls",c.mtls,{"security.mtls"});
     boolean("verify_client",c.verify_client,{"security.verify_client","security.verify-client"}); boolean("verify-client",c.verify_client,{"security.verify-client"});
+    boolean("polling_clear_webhook",c.polling_clear_webhook,{"telegram.polling_clear_webhook"});
   }
   const char* env_token = std::getenv("TELEGRAM_BOT_TOKEN");
   if (env_token && *env_token) c.token = env_token;
   return c;
 }
-std::string telegram_request(const Config&c,const std::string&m,const std::string&form){std::string url="https://api.telegram.org/bot"+c.token+"/"+m,cmd="curl --fail --silent --show-error --max-time 30 -X POST";auto fields=parse_form(form);bool multipart=false;for(const auto& kv:fields)multipart=multipart||is_file_reference(kv.second);if(multipart){for(const auto& kv:fields){std::string item=kv.first+"=";if(is_file_reference(kv.second))item+="@"+resolve_upload_path(c.upload_root,file_reference_path(kv.second));else item+=kv.second;cmd+=" -F "+shell_quote(item);}}else cmd+=" --data "+shell_quote(form);cmd+=" "+shell_quote(url);FILE*p=popen(cmd.c_str(),"r");if(!p)return{};std::string out;char b[4096];while(fgets(b,sizeof(b),p))out+=b;pclose(p);return out;}
+std::string telegram_request(const Config&c,const std::string&m,const std::string&form){const auto timeout=m=="getUpdates"?std::max<unsigned long long>(30,static_cast<unsigned long long>(c.polling_timeout_seconds)+5):30;std::string url="https://api.telegram.org/bot"+c.token+"/"+m,cmd="curl --silent --show-error --max-time "+std::to_string(timeout)+" -X POST";auto fields=parse_form(form);bool multipart=false;for(const auto& kv:fields)multipart=multipart||is_file_reference(kv.second);if(multipart){for(const auto& kv:fields){std::string item=kv.first+"=";if(is_file_reference(kv.second))item+="@"+resolve_upload_path(c.upload_root,file_reference_path(kv.second));else item+=kv.second;cmd+=" -F "+shell_quote(item);}}else cmd+=" --data "+shell_quote(form);cmd+=" "+shell_quote(url);FILE*p=popen(cmd.c_str(),"r");if(!p)return{};std::string out;char b[4096];while(fgets(b,sizeof(b),p))out+=b;pclose(p);return out;}
 int run_http(Runtime&runtime,const Config&config){
   const bool use_tls=config.tls||config.mtls;
   SSL_CTX* tls_ctx=nullptr;
@@ -816,5 +1004,5 @@ int run_http(Runtime&runtime,const Config&config){
   int fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0){cleanup();return 2;}int yes=1;setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_port=htons(port);addr.sin_addr.s_addr=inet_addr(config.listen.substr(0,colon).c_str());if(bind(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))<0||listen(fd,16)<0){close(fd);cleanup();return 2;}
   for(;;){int c=accept(fd,nullptr,nullptr);if(c<0)break;SSL* ssl=nullptr;if(use_tls){ssl=SSL_new(tls_ctx);if(!ssl){close(c);continue;}SSL_set_fd(ssl,c);if(SSL_accept(ssl)<=0){SSL_free(ssl);close(c);continue;}}
     auto receive=[&](char*buf,std::size_t n)->ssize_t{return use_tls?SSL_read(ssl,buf,static_cast<int>(n)):read(c,buf,n);};auto send_data=[&](const char*buf,std::size_t n)->ssize_t{return use_tls?SSL_write(ssl,buf,static_cast<int>(n)):write(c,buf,n);};
-    std::string req;char b[4096];ssize_t n;while((n=receive(b,sizeof(b)))>0){req.append(b,n);auto sep=req.find("\r\n\r\n");if(sep!=std::string::npos){auto cl=header_value(req,"content-length");std::size_t want=0;try{want=std::stoul(cl);}catch(...){ }if(req.size()>=sep+4+want)break;}if(req.size()>4*1024*1024+16*1024)break;}auto line=req.substr(0,req.find("\r\n"));std::istringstream first(line);std::string method,path,version;first>>method>>path>>version;auto sep=req.find("\r\n\r\n");std::string body=sep==std::string::npos?std::string{}:req.substr(sep+4);auto cl=header_value(req,"content-length");std::size_t want=0;try{want=std::stoul(cl);}catch(...){ }if(body.size()>want)body.resize(want);int code=404;std::string text="not found";if(method=="GET"&&path=="/health"){code=200;text=runtime.health();}else if(method=="GET"&&path=="/ready"){code=runtime.readiness()=="ready"?200:503;text=runtime.readiness();}else if(method=="GET"&&path==config.metrics_path){code=200;text=runtime.metrics();}else if(method=="POST"&&path==config.webhook_path&&(!config.webhook_secret.empty()?secret_equal(header_value(req,"x-telegram-bot-api-secret-token"),config.webhook_secret):false)){runtime.metrics_state().webhook_requests++;if(want>4*1024*1024||body.size()!=want){code=want>4*1024*1024?413:400;text=want>4*1024*1024?"payload too large":"invalid content length";}else if(!valid_webhook_update(body)){code=400;text="invalid Telegram update";}else{auto raw_id=json_string(body,"update_id");std::int64_t update_id=0;try{update_id=std::stoll(raw_id);}catch(...){ }code=runtime.enqueue({update_id,body})?202:503;text=code==202?"accepted":"queue full";}}else if(path==config.webhook_path){code=method=="POST"?403:405;text=code==403?"forbidden":"method not allowed";}std::string status=code==200?"OK":code==202?"Accepted":code==400?"Bad Request":code==403?"Forbidden":code==404?"Not Found":code==405?"Method Not Allowed":code==413?"Payload Too Large":code==503?"Service Unavailable":"Internal Server Error";std::string resp="HTTP/1.1 "+std::to_string(code)+" "+status+"\r\nContent-Type: text/plain\r\nContent-Length: "+std::to_string(text.size())+"\r\nConnection: close\r\n\r\n"+text;const ssize_t written=send_data(resp.data(),resp.size());(void)written;if(ssl){SSL_shutdown(ssl);SSL_free(ssl);}close(c);}close(fd);cleanup();return 0;}
+    std::string req;char b[4096];ssize_t n;while((n=receive(b,sizeof(b)))>0){req.append(b,n);auto sep=req.find("\r\n\r\n");if(sep!=std::string::npos){auto cl=header_value(req,"content-length");std::size_t want=0;try{want=std::stoul(cl);}catch(...){ }if(req.size()>=sep+4+want)break;}if(req.size()>4*1024*1024+16*1024)break;}auto line=req.substr(0,req.find("\r\n"));std::istringstream first(line);std::string method,path,version;first>>method>>path>>version;auto sep=req.find("\r\n\r\n");std::string body=sep==std::string::npos?std::string{}:req.substr(sep+4);auto cl=header_value(req,"content-length");std::size_t want=0;try{want=std::stoul(cl);}catch(...){ }if(body.size()>want)body.resize(want);int code=404;std::string text="not found";if(method=="GET"&&path=="/health"){code=200;text=runtime.health();}else if(method=="GET"&&path=="/ready"){code=runtime.readiness()=="ready"?200:503;text=runtime.readiness();}else if(method=="GET"&&path==config.metrics_path){code=200;text=runtime.metrics();}else if(method=="POST"&&path==config.webhook_path&&(!config.webhook_secret.empty()?secret_equal(header_value(req,"x-telegram-bot-api-secret-token"),config.webhook_secret):false)){if(want>4*1024*1024||body.size()!=want){code=want>4*1024*1024?413:400;text=want>4*1024*1024?"payload too large":"invalid content length";}else if(!valid_webhook_update(body)){code=400;text="invalid Telegram update";}else{auto raw_id=json_string(body,"update_id");std::int64_t update_id=0;try{update_id=std::stoll(raw_id);}catch(...){ }code=runtime.enqueue({update_id,body})?202:503;text=code==202?"accepted":"queue full";}}else if(path==config.webhook_path){code=method=="POST"?403:405;text=code==403?"forbidden":"method not allowed";}if(method=="POST"&&path==config.webhook_path){runtime.metrics_state().webhook_requests++;if(code==202)runtime.metrics_state().webhook_accepted++;else runtime.metrics_state().webhook_rejected++;}std::string status=code==200?"OK":code==202?"Accepted":code==400?"Bad Request":code==403?"Forbidden":code==404?"Not Found":code==405?"Method Not Allowed":code==413?"Payload Too Large":code==503?"Service Unavailable":"Internal Server Error";std::string resp="HTTP/1.1 "+std::to_string(code)+" "+status+"\r\nContent-Type: text/plain\r\nContent-Length: "+std::to_string(text.size())+"\r\nConnection: close\r\n\r\n"+text;const ssize_t written=send_data(resp.data(),resp.size());(void)written;if(ssl){SSL_shutdown(ssl);SSL_free(ssl);}close(c);}close(fd);cleanup();return 0;}
 } // namespace llcpp

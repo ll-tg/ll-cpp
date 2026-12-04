@@ -30,11 +30,11 @@ Use `--help` for launcher options. `--validate` fetches and validates the live A
 
 ## Configuration and runtime
 
-`load_config` reads TOML and applies `TELEGRAM_BOT_TOKEN` last. The template is config.toml.example. Supported settings include token, webhook or polling mode, listen address, webhook path and secret, metrics path, durable spool and dead-letter paths, queue capacity, worker count, retry count, polling timeout, upload root, live schema URL, TLS/mTLS certificate paths, and client verification.
+`load_config` reads TOML and applies `TELEGRAM_BOT_TOKEN` last. The template is config.toml.example. Supported settings include token, webhook or polling mode, listen address, webhook path and secret, metrics path, durable spool and dead-letter paths, queue capacity, worker count, retry count and exponential retry base, polling timeout/limit, optional persistent polling offset and webhook clearing, API pacing, upload root, live schema URL, TLS/mTLS certificate paths, and client verification.
 
 `Schema::fetch` retrieves and validates that catalog at runtime; no local JSON snapshot is used. Startup fails with a diagnostic if the catalog cannot be fetched or parsed.
 
-Webhook mode exposes health, readiness, metrics, and the configured webhook endpoint. It validates the secret header, content length, JSON update shape, duplicate queue entries, and queue capacity. Polling mode calls `getUpdates`, advances the offset only for accepted updates, and uses the same durable queue and worker pool. Failed updates are retried up to `max_retries`; exhausted updates are written to the dead-letter file. Queue frames are fsynced and replayed on restart.
+Webhook mode exposes health, readiness, metrics, and the configured webhook endpoint. It validates the secret header, content length, JSON update shape, duplicate queue entries, and queue capacity. Polling mode calls `getUpdates` with a configured batch limit, advances the offset only after durable queue admission, optionally persists the offset with a checksum, and can clear an existing webhook without dropping pending updates. Polling transport/API failures back off; failed handlers use bounded exponential retry delays up to `max_retries`, then write exhausted updates to the dead-letter file. Queue frames and polling offsets are fsynced and replayed/loaded on restart.
 
 Local multipart media is restricted to `upload_root`. Absolute paths, traversal, symlink escapes, missing files, non-regular files, and files larger than 16 MiB are rejected. TLS requires a certificate and private key; mTLS additionally requires a CA and can require a client certificate.
 
@@ -70,20 +70,20 @@ Malformed routes, duplicate routes, legacy separators, `event:` prefixes, method
 
 ## API surface
 
-`llcpp::Api` provides generic `call` plus compatibility aliases and typed helpers for messages, media, albums, edits, keyboards, polls, locations, replies, forwards, copies, callbacks, and inline queries. `Api::canonical_method` accepts Telegram camelCase, snake_case, kebab-case, and documented compatibility aliases. Runtime schema metadata is available through `Runtime::schema()` and is used for generic positional route validation.
+`llcpp::Api` provides generic `call` plus compatibility aliases and typed helpers for messages, media, albums, edits, keyboards, polls, locations, replies, forwards, copies, callbacks, and inline queries. `Api::canonical_method` accepts Telegram camelCase, snake_case, kebab-case, and documented compatibility aliases. API calls apply a configurable process-local pacing limit and enforce the client-observed `getUpdates`/`setWebhook` mutual exclusion; `reset_update_mode()` clears only local observation. Telegram `ok=false` responses throw `Api::Error`, which exposes the error code, `parameters.retry_after`, and `parameters.migrate_to_chat_id`; callers decide whether/when to retry. Runtime schema metadata is available through `Runtime::schema()` and is used for generic positional route validation.
 
 `llcpp::DurableQueue` provides bounded push/pop, fsynced persistence, replay, acknowledgement, retry, dead-letter behavior, and explicit `replay_dead_letters()` recovery. Empty spool/dead-letter paths select a bounded memory-only queue without filesystem writes. `Runtime` exposes health, readiness, Prometheus-style metrics, reload, polling, webhook serving, worker processing, native `Middleware` transformation/rejection, policy admission, and `AuditHook` lifecycle events (`rejected`, `processed`, `retry`, and `dead-letter`). `Runtime::set_policy_hook` returns a `PolicyDecision` (`allow`, `bucket`, `cost`) before queue admission; configured local token buckets use `set_policy_bucket(name, capacity, refill_per_second)` and may use an injected steady clock with `set_policy_clock`. An empty bucket is unmetered; a named but unconfigured bucket, a negative cost, a denying decision, or a hook exception rejects admission. This is in-process rate limiting, not a distributed quota service. `Bot` provides deterministic first-match dispatch for commands, text, event names, exact event payloads, and regular-expression payload filters.
 
 ## Intentional exclusion and known parity limits
 
-The C++ runner intentionally rejects embedded foreign-language blocks and their language-target references:
+The C++ runner intentionally rejects embedded foreign-language blocks and their language-target references (the explicitly excluded `@language` scope):
 
 ```text
 @language name { ... }
 /buy lua:purchase
 ```
 
-They fail with `native @language blocks are not supported by the C++ runner` or `foreign-language references are not supported by the C++ runner`. Lua policy files and foreign-language runners are outside this C++-only implementation. The native policy hook does not provide transform/route policy hooks, principal/capability ACL integration, shared cluster quotas, or distributed outbound request pacing. Other limitations remain: the durable queue is single-process rather than cluster-coordinated; injected `Storage` exposes get/put/erase/close and has runtime ownership/lifecycle integration, but does not back queue or application persistence; configuration/runtime support for cluster leases/shared queues, polling offset/limit settings, and TLS certificate auto-reload is absent. See the CONFORMANCE-MATRIX.md for the scoped implementation inventory.
+They fail with `native @language blocks are not supported by the C++ runner` or `foreign-language references are not supported by the C++ runner`. Lua policy files and foreign-language runners are outside this C++-only implementation. Remaining parity gaps include richer callback/inline/event context and route semantics, principal/capability ACL integration and Lua transform/route policy hooks, cluster-shared queues/quotas, persistent application storage, TLS certificate auto-reload, and host-native systemd installation/rolling deployment/TLS renewal. The C++ listener also remains a single-threaded POSIX implementation and has no production reverse-proxy/service orchestration. API response `retry_after` is surfaced but does not cause automatic retries; HTTP status/header metadata, separate GET/JSON/multipart transports, and API call timing hooks are not exposed. See CONFORMANCE-MATRIX.md for the scoped implementation inventory.
 
 ## Tests and audits
 
