@@ -40,6 +40,8 @@ struct Config {
   std::string polling_offset_path;
   bool polling_clear_webhook = false;
   unsigned api_rate_limit_per_second = 30;
+  unsigned api_retry_attempts = 1;
+  unsigned api_retry_max_delay_seconds = 30;
   bool tls = false;
   bool mtls = false;
   std::string cert;
@@ -184,6 +186,13 @@ class LeaseCoordinator {
 
 using Handler = std::function<bool(const Update&)>;
 using ApiTransport = std::function<std::string(const std::string&, const std::string&)>;
+struct ApiResponse {
+  std::string body;
+  int http_status = 0;
+  std::map<std::string, std::string> headers;
+  std::string transport_error;
+};
+using ApiResponseTransport = std::function<ApiResponse(const std::string&, const std::string&)>;
 using Middleware = std::function<bool(Update&)>;
 using AuditHook = std::function<void(const Update&, const std::string&)>;
 
@@ -256,18 +265,28 @@ class Api {
   class Error : public std::runtime_error {
    public:
     Error(std::string method, int code, std::int64_t retry_after,
-          std::int64_t migrate_to_chat_id, std::string description);
+          std::int64_t migrate_to_chat_id, std::string description,
+          int http_status = 0, std::map<std::string, std::string> headers = {},
+          std::string transport_error = {});
     const std::string& method() const noexcept { return method_; }
     int error_code() const noexcept { return error_code_; }
     std::int64_t retry_after() const noexcept { return retry_after_; }
     std::int64_t migrate_to_chat_id() const noexcept { return migrate_to_chat_id_; }
+    int http_status() const noexcept { return http_status_; }
+    const std::map<std::string, std::string>& response_headers() const noexcept { return headers_; }
+    std::string header(const std::string& name) const;
+    const std::string& transport_error() const noexcept { return transport_error_; }
    private:
     std::string method_;
     int error_code_;
     std::int64_t retry_after_;
     std::int64_t migrate_to_chat_id_;
+    int http_status_;
+    std::map<std::string, std::string> headers_;
+    std::string transport_error_;
   };
   explicit Api(const Config& config, ApiTransport transport = {});
+  void set_response_transport(ApiResponseTransport transport);
   std::string call(const std::string& method, const std::string& form = {}) const;
   static void validate_method_params(const std::string& method, const std::map<std::string, std::string>& params);
   std::string sendMessage(const std::string& chat_id, const std::string& text) const;
@@ -296,6 +315,7 @@ class Api {
  private:
   const Config* config_;
   ApiTransport transport_;
+  ApiResponseTransport response_transport_;
   mutable std::mutex state_mutex_;
   mutable std::chrono::steady_clock::time_point last_call_{};
   mutable unsigned update_mode_ = 0; // 0 unset, 1 polling, 2 webhook

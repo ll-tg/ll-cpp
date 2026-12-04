@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <cmath>
 #include <limits>
+#include <sys/wait.h>
 
 namespace llcpp {
 namespace {
@@ -159,18 +160,32 @@ class JsonValidator {
   bool object(bool top){if(p>=s.size()||s[p++]!='{')return false;ws();if(p<s.size()&&s[p]=='}'){++p;return true;}while(true){std::string key;if(!string(&key))return false;ws();if(p>=s.size()||s[p++]!=':')return false;ws();std::size_t a=p;if(!value())return false;if(top&&key=="update_id"){auto t=s.substr(a,p-a);try{std::size_t n=0;auto id=std::stoll(t,&n);if(n==t.size()){found_id=true;update_id=id;}}catch(...){}}ws();if(p>=s.size())return false;char c=s[p++];if(c=='}')return true;if(c!=',')return false;ws();}}
 };
 std::vector<std::string> json_updates(const std::string& body){std::vector<std::string> out;std::size_t p=0;while((p=body.find("\"update_id\"",p))!=std::string::npos){auto start=body.rfind('{',p);if(start==std::string::npos)break;int depth=0;bool quoted=false,esc=false;for(std::size_t i=start;i<body.size();++i){char c=body[i];if(quoted){if(esc)esc=false;else if(c=='\\')esc=true;else if(c=='\"')quoted=false;}else if(c=='\"')quoted=true;else if(c=='{')++depth;else if(c=='}'&&--depth==0){out.push_back(body.substr(start,i-start+1));p=i+1;break;}}if(p<=start)break;}return out;}
+std::string lowercase(std::string value){for(auto& c:value)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));return value;}
+bool safe_retry_method(const std::string& method){
+  static const std::set<std::string> safe={"getUpdates","getMe","getChat","getChatMember","getChatAdministrators","getChatMemberCount","getUserProfilePhotos","getFile","getWebhookInfo","getMyCommands","getMyName","getMyDescription","getMyShortDescription","getMyDefaultAdministratorRights","getChatMenuButton","getStickerSet","getCustomEmojiStickers","getForumTopicIconStickers","getBusinessConnection","getChatBoost","getUserChatBoosts","getAvailableGifts","getStarTransactions"};
+  return safe.count(method)!=0;
+}
+std::int64_t integer_value(const std::string& raw){try{std::size_t used=0;const auto value=std::stoll(raw,&used);return used==raw.size()?value:0;}catch(...){return 0;}}
+std::int64_t retry_after_header(const std::map<std::string,std::string>& headers){auto it=headers.find("retry-after");if(it==headers.end())return 0;const auto value=trim(it->second);if(value.empty()||!std::all_of(value.begin(),value.end(),[](unsigned char c){return std::isdigit(c);}))return 0;return integer_value(value);}
 }
 
+ApiResponse telegram_request_response(const Config&, const std::string&, const std::string&);
 bool valid_webhook_update(const std::string& payload){return JsonValidator(payload).update();}
 
 Api::Error::Error(std::string method, int code, std::int64_t retry_after,
-                  std::int64_t migrate_to_chat_id, std::string description)
+                  std::int64_t migrate_to_chat_id, std::string description,
+                  int http_status, std::map<std::string, std::string> headers,
+                  std::string transport_error)
     : std::runtime_error("Telegram " + method + " failed: " + description +
-                         " (code=" + std::to_string(code) + ")"),
+                         " (code=" + std::to_string(code) +
+                         (http_status ? ", HTTP=" + std::to_string(http_status) : std::string{}) + ")"),
       method_(std::move(method)), error_code_(code), retry_after_(retry_after),
-      migrate_to_chat_id_(migrate_to_chat_id) {}
+      migrate_to_chat_id_(migrate_to_chat_id), http_status_(http_status),
+      headers_(std::move(headers)), transport_error_(std::move(transport_error)) {}
+std::string Api::Error::header(const std::string& name) const {const auto it=headers_.find(lowercase(name));return it==headers_.end()?std::string{}:it->second;}
 
-Api::Api(const Config& c,ApiTransport t):config_(&c),transport_(std::move(t)){}
+Api::Api(const Config& c,ApiTransport t):config_(&c),transport_(std::move(t)){if(c.api_retry_attempts>3||c.api_retry_max_delay_seconds>60)throw std::invalid_argument("API retry attempts must be 0..3 and max delay must be 0..60 seconds");}
+void Api::set_response_transport(ApiResponseTransport transport){response_transport_=std::move(transport);}
 std::string Api::canonical_method(const std::string& method){if(method=="poll")return "getUpdates";if(method=="webhook")return "setWebhook";if(method=="unwebhook")return "deleteWebhook";if(method=="kickChatMember")return "banChatMember";if(method=="getChatMembersCount")return "getChatMemberCount";std::string o;bool upper=false;for(char c:method){if(c=='_'||c=='-'){upper=true;continue;}o+=upper?char(std::toupper(static_cast<unsigned char>(c))):c;upper=false;}return o;}
 void Api::validate_method_params(const std::string& raw,const std::map<std::string,std::string>& p){auto m=canonical_method(raw);
 auto require=[&](std::initializer_list<const char*> names){for(const char* name:names){auto i=p.find(name);if(i==p.end()||trim(i->second).empty())throw std::invalid_argument(std::string("Telegram ")+m+" requires parameter "+name);}};
@@ -332,31 +347,48 @@ std::string Api::call(const std::string& method, const std::string& form) const 
     }
   }
 
+  if(config_->api_retry_attempts>3||config_->api_retry_max_delay_seconds>60)throw std::invalid_argument("API retry attempts must be 0..3 and max delay must be 0..60 seconds");
   {
-    std::unique_lock<std::mutex> lock(state_mutex_);
+    std::lock_guard<std::mutex> lock(state_mutex_);
     if(c=="getUpdates"&&update_mode_==2)throw std::logic_error("Telegram getUpdates cannot be used while a webhook is active; call deleteWebhook first");
     if(c=="setWebhook"&&update_mode_==1)throw std::logic_error("Telegram setWebhook cannot be used after polling on this client; deleteWebhook or reset the client mode first");
-    if(config_->api_rate_limit_per_second>0){
-      const auto interval=std::chrono::nanoseconds(1000000000ULL/config_->api_rate_limit_per_second);
-      const auto now=std::chrono::steady_clock::now();
-      if(last_call_!=std::chrono::steady_clock::time_point{}&&now-last_call_<interval)
-        std::this_thread::sleep_for(interval-(now-last_call_));
-      last_call_=std::chrono::steady_clock::now();
-    }
   }
-  const auto response = transport_ ? transport_(c, normalized) : telegram_request(*config_, c, normalized);
-  if (json_top_level_value(response, "ok") == "false") {
-    auto description = json_string(response, "description");
-    if (description.empty()) description = "Telegram API returned ok=false";
-    auto integer = [](const std::string& raw) -> std::int64_t {
-      try { std::size_t used = 0; const auto value = std::stoll(raw, &used); return used == raw.size() ? value : 0; }
-      catch (...) { return 0; }
-    };
-    const auto parameters = json_top_level_value(response, "parameters");
-    throw Error(c, static_cast<int>(integer(json_top_level_value(response, "error_code"))),
-                integer(json_top_level_value(parameters, "retry_after")),
-                integer(json_top_level_value(parameters, "migrate_to_chat_id")),
-                std::move(description));
+  ApiResponse result;
+  for(unsigned attempt=0;;++attempt){
+    {
+      std::unique_lock<std::mutex> lock(state_mutex_);
+      if(config_->api_rate_limit_per_second>0){
+        const auto interval=std::chrono::nanoseconds(1000000000ULL/config_->api_rate_limit_per_second);
+        const auto now=std::chrono::steady_clock::now();
+        if(last_call_!=std::chrono::steady_clock::time_point{}&&now-last_call_<interval)
+          std::this_thread::sleep_for(interval-(now-last_call_));
+        last_call_=std::chrono::steady_clock::now();
+      }
+    }
+    if(response_transport_)result=response_transport_(c,normalized);
+    else if(transport_)result.body=transport_(c,normalized);
+    else result=telegram_request_response(*config_,c,normalized);
+
+    const bool api_failure=json_top_level_value(result.body,"ok")=="false";
+    const auto api_code=static_cast<int>(integer_value(json_top_level_value(result.body,"error_code")));
+    const bool http_failure=result.http_status>=400;
+    if(result.transport_error.empty()&&!http_failure&&!api_failure)break;
+
+    auto description=json_string(result.body,"description");
+    if(description.empty())description=result.transport_error.empty()?
+      (http_failure?"HTTP request failed":"Telegram API returned ok=false"):"Telegram transport failed";
+    const auto parameters=json_top_level_value(result.body,"parameters");
+    const auto retry_after=integer_value(json_top_level_value(parameters,"retry_after"));
+    const auto migrate_to=integer_value(json_top_level_value(parameters,"migrate_to_chat_id"));
+    const bool too_many=api_code==429||result.http_status==429;
+    auto delay=retry_after>0?retry_after:retry_after_header(result.headers);
+    if(too_many&&safe_retry_method(c)&&attempt<config_->api_retry_attempts&&delay>0&&
+       delay<=static_cast<std::int64_t>(config_->api_retry_max_delay_seconds)){
+      std::this_thread::sleep_for(std::chrono::seconds(delay));
+      continue;
+    }
+    throw Error(c,api_code,retry_after,migrate_to,std::move(description),result.http_status,
+                std::move(result.headers),std::move(result.transport_error));
   }
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -364,7 +396,7 @@ std::string Api::call(const std::string& method, const std::string& form) const 
     else if(c=="setWebhook")update_mode_=2;
     else if(c=="deleteWebhook")update_mode_=0;
   }
-  return response;
+  return result.body;
 }
 std::string Api::sendMessage(const std::string& id,const std::string& text)const{return call("sendMessage","chat_id="+url_encode(id)+"&text="+url_encode(text));}
 std::string Api::send_message(const std::string& id,const std::string& text)const{return sendMessage(id,text);}
@@ -776,6 +808,7 @@ bool Runtime::save_polling_offset(std::int64_t offset)const{
 bool Runtime::start(Handler h,std::string* error){
   if(storage_&&storage_closed_.load()){if(error)*error="storage is already closed";return false;}
   if(running_.exchange(true))return false;
+  if(config_.api_retry_attempts>3||config_.api_retry_max_delay_seconds>60){if(error)*error="API retry attempts must be 0..3 and max delay must be 0..60 seconds";running_=false;return false;}
   if(config_.mode!="webhook"&&config_.mode!="polling"){if(error)*error="mode must be webhook or polling";running_=false;return false;}
   if(config_.webhook_path.empty()||config_.webhook_path.front()!='/'){if(error)*error="webhook_path must start with /";running_=false;return false;}
   if(config_.mode=="polling"){
@@ -850,15 +883,28 @@ void Runtime::polling_loop(){
       continue;
     }
     metrics_.polling_requests++;
+    bool fail_closed=false;
     try{
       if(!webhook_cleared){
-        const auto cleared=telegram_request(Config(config_),"deleteWebhook","drop_pending_updates=false");
-        if(json_top_level_value(cleared,"ok")!="true")throw std::runtime_error("Telegram deleteWebhook failed before polling");
+        const auto cleared=telegram_request_response(Config(config_),"deleteWebhook","drop_pending_updates=false");
+        if(!cleared.transport_error.empty()||cleared.http_status>=400||json_top_level_value(cleared.body,"ok")!="true"){
+          fail_closed=true;
+          throw std::runtime_error("Telegram deleteWebhook failed before polling");
+        }
         webhook_cleared=true;
       }
       const auto limit=std::clamp<unsigned>(config_.polling_limit,1,100);
-      auto body=telegram_request(Config(config_),"getUpdates","offset="+std::to_string(polling_offset_)+"&limit="+std::to_string(limit)+"&timeout="+std::to_string(config_.polling_timeout_seconds));
-      if(json_top_level_value(body,"ok")!="true"){
+      auto response=telegram_request_response(Config(config_),"getUpdates","offset="+std::to_string(polling_offset_)+"&limit="+std::to_string(limit)+"&timeout="+std::to_string(config_.polling_timeout_seconds));
+      const auto& body=response.body;
+      if(!response.transport_error.empty()||response.http_status>=400||json_top_level_value(body,"ok")!="true"){
+        const auto code=integer_value(json_top_level_value(body,"error_code"));
+        const auto parameters=json_top_level_value(body,"parameters");
+        const auto api_delay=integer_value(json_top_level_value(parameters,"retry_after"));
+        const auto delay=api_delay>0?api_delay:retry_after_header(response.headers);
+        if(code==429||response.http_status==429){
+          if(delay>0&&delay<=static_cast<std::int64_t>(config_.api_retry_max_delay_seconds))backoff_seconds=static_cast<unsigned>(delay);
+          else if(delay>static_cast<std::int64_t>(config_.api_retry_max_delay_seconds))fail_closed=true;
+        }
         auto description=json_string(body,"description");
         throw std::runtime_error(description.empty()?"Telegram getUpdates returned an invalid response":description);
       }
@@ -881,6 +927,7 @@ void Runtime::polling_loop(){
       metrics_.polling_errors++;
       std::unique_lock<std::mutex> wait_lock(lease_wait_mutex_);
       lease_wait_cv_.wait_for(wait_lock,std::chrono::seconds(backoff_seconds),[this]{return !running_.load();});
+      if(fail_closed)break;
       backoff_seconds=std::min<unsigned>(backoff_seconds*2,30);
     }
   }
@@ -980,15 +1027,50 @@ Config load_config(const std::string& path) {
     str("schema_url",c.schema_url,{"telegram.schema_url"}); str("cert",c.cert,{"security.cert"}); str("key",c.key,{"security.key"}); str("ca",c.ca,{"security.ca","security.CA"});
     size("queue_capacity",c.queue_capacity); size("workers",c.workers);
     uint("max_retries",c.max_retries,{"runtime.max_retries"}); uint("retry_base_seconds",c.retry_base_seconds,{"runtime.retry_base_seconds"}); uint("polling_timeout_seconds",c.polling_timeout_seconds,{"telegram.polling_timeout_seconds"}); uint("polling_limit",c.polling_limit,{"telegram.polling_limit"}); uint("api_rate_limit_per_second",c.api_rate_limit_per_second,{"telegram.api_rate_limit_per_second"});
+    uint("api_retry_attempts",c.api_retry_attempts,{"telegram.api_retry_attempts"}); uint("api_retry_max_delay_seconds",c.api_retry_max_delay_seconds,{"telegram.api_retry_max_delay_seconds"});
     boolean("tls",c.tls,{"security.tls"}); boolean("mtls",c.mtls,{"security.mtls"});
     boolean("verify_client",c.verify_client,{"security.verify_client","security.verify-client"}); boolean("verify-client",c.verify_client,{"security.verify-client"});
     boolean("polling_clear_webhook",c.polling_clear_webhook,{"telegram.polling_clear_webhook"});
   }
+  if(c.api_retry_attempts>3||c.api_retry_max_delay_seconds>60)throw std::runtime_error("API retry attempts must be 0..3 and max delay must be 0..60 seconds");
   const char* env_token = std::getenv("TELEGRAM_BOT_TOKEN");
   if (env_token && *env_token) c.token = env_token;
   return c;
 }
-std::string telegram_request(const Config&c,const std::string&m,const std::string&form){const auto timeout=m=="getUpdates"?std::max<unsigned long long>(30,static_cast<unsigned long long>(c.polling_timeout_seconds)+5):30;std::string url="https://api.telegram.org/bot"+c.token+"/"+m,cmd="curl --silent --show-error --max-time "+std::to_string(timeout)+" -X POST";auto fields=parse_form(form);bool multipart=false;for(const auto& kv:fields)multipart=multipart||is_file_reference(kv.second);if(multipart){for(const auto& kv:fields){std::string item=kv.first+"=";if(is_file_reference(kv.second))item+="@"+resolve_upload_path(c.upload_root,file_reference_path(kv.second));else item+=kv.second;cmd+=" -F "+shell_quote(item);}}else cmd+=" --data "+shell_quote(form);cmd+=" "+shell_quote(url);FILE*p=popen(cmd.c_str(),"r");if(!p)return{};std::string out;char b[4096];while(fgets(b,sizeof(b),p))out+=b;pclose(p);return out;}
+ApiResponse telegram_request_response(const Config&c,const std::string&m,const std::string&form){
+  const auto timeout=m=="getUpdates"?std::max<unsigned long long>(30,static_cast<unsigned long long>(c.polling_timeout_seconds)+5):30;
+  const std::string url="https://api.telegram.org/bot"+c.token+"/"+m;
+  std::string cmd="curl --silent --show-error --include --max-time "+std::to_string(timeout)+" -X POST";
+  const auto fields=parse_form(form);bool multipart=false;for(const auto& kv:fields)multipart=multipart||is_file_reference(kv.second);
+  if(multipart){for(const auto& kv:fields){std::string item=kv.first+"=";if(is_file_reference(kv.second))item+="@"+resolve_upload_path(c.upload_root,file_reference_path(kv.second));else item+=kv.second;cmd+=" -F "+shell_quote(item);}}
+  else cmd+=" --data "+shell_quote(form);
+  cmd+=" --write-out "+shell_quote("\n__LLCPP_HTTP_STATUS__%{http_code}")+" "+shell_quote(url);
+  FILE* pipe=popen(cmd.c_str(),"r");if(!pipe)return {{},0,{},"could not start curl"};
+  std::string wire;char buffer[4096];while(fgets(buffer,sizeof(buffer),pipe))wire+=buffer;
+  const int raw_status=pclose(pipe);
+  ApiResponse result;
+  const std::string marker="\n__LLCPP_HTTP_STATUS__";
+  const auto marker_at=wire.rfind(marker);
+  if(marker_at!=std::string::npos){const auto raw=wire.substr(marker_at+marker.size());result.http_status=static_cast<int>(integer_value(raw));wire.resize(marker_at);}
+  while(wire.rfind("HTTP/",0)==0){
+    const auto split=wire.find("\r\n\r\n");if(split==std::string::npos)break;
+    std::istringstream headers(wire.substr(0,split));std::string line;std::getline(headers,line);
+    if(!line.empty()&&line.back()=='\r')line.pop_back();
+    std::istringstream status_line(line);std::string protocol;int status=0;status_line>>protocol>>status;if(status)result.http_status=status;
+    std::map<std::string,std::string> block;
+    while(std::getline(headers,line)){if(!line.empty()&&line.back()=='\r')line.pop_back();const auto colon=line.find(':');if(colon==std::string::npos)continue;const auto key=lowercase(trim(line.substr(0,colon)));const auto value=trim(line.substr(colon+1));if(!key.empty())block[key]=value;}
+    result.headers=std::move(block);wire.erase(0,split+4);
+    if(wire.rfind("HTTP/",0)!=0)break;
+  }
+  result.body=std::move(wire);
+  if(raw_status==-1||!WIFEXITED(raw_status)||WEXITSTATUS(raw_status)!=0){
+    const int exit_code=raw_status!=-1&&WIFEXITED(raw_status)?WEXITSTATUS(raw_status):-1;
+    result.transport_error="curl transport failed"+(exit_code>=0?" (exit="+std::to_string(exit_code)+")":std::string{});
+  }
+  if(result.http_status==0&&result.transport_error.empty())result.transport_error="curl returned no HTTP response";
+  return result;
+}
+std::string telegram_request(const Config&c,const std::string&m,const std::string&form){return telegram_request_response(c,m,form).body;}
 int run_http(Runtime&runtime,const Config&config){
   const bool use_tls=config.tls||config.mtls;
   SSL_CTX* tls_ctx=nullptr;

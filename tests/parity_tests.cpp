@@ -130,6 +130,66 @@ void test_api_transport_and_validation() {
     assert(error.migrate_to_chat_id() == -100123);
     assert(std::string(error.what()).find("Too Many Requests") != std::string::npos);
   }
+
+  llcpp::Config retry_config;
+  retry_config.api_rate_limit_per_second = 0;
+  retry_config.api_retry_attempts = 1;
+  retry_config.api_retry_max_delay_seconds = 2;
+  unsigned safe_attempts = 0;
+  llcpp::Api safe_retry(retry_config);
+  safe_retry.set_response_transport([&](const std::string&, const std::string&) {
+    ++safe_attempts;
+    if (safe_attempts == 1) return llcpp::ApiResponse{
+      R"({"ok":false,"error_code":429,"description":"Too Many Requests"})", 429,
+      {{"retry-after", "1"}}, {}};
+    return llcpp::ApiResponse{R"({"ok":true,"result":true})", 200, {}, {}};
+  });
+  assert(safe_retry.call("getMe").find("\"ok\":true") != std::string::npos);
+  assert(safe_attempts == 2);
+
+  unsigned side_effect_attempts = 0;
+  llcpp::Api no_side_effect_retry(retry_config);
+  no_side_effect_retry.set_response_transport([&](const std::string&, const std::string&) {
+    ++side_effect_attempts;
+    return llcpp::ApiResponse{
+      R"({"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":17}})",
+      429, {{"retry-after", "17"}, {"x-telegram-test", "kept"}}, {}};
+  });
+  try {
+    (void)no_side_effect_retry.call("sendMessage", "chat_id=123&text=once");
+    assert(false && "non-idempotent side effects must not be retried automatically");
+  } catch (const llcpp::Api::Error& error) {
+    assert(error.error_code() == 429);
+    assert(error.retry_after() == 17);
+    assert(error.http_status() == 429);
+    assert(error.header("Retry-After") == "17");
+    assert(error.header("X-Telegram-Test") == "kept");
+  }
+  assert(side_effect_attempts == 1);
+
+  unsigned over_bound_attempts = 0;
+  llcpp::Api over_bound_retry(retry_config);
+  over_bound_retry.set_response_transport([&](const std::string&, const std::string&) {
+    ++over_bound_attempts;
+    return llcpp::ApiResponse{
+      R"({"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":99}})",
+      429, {}, {}};
+  });
+  try {
+    (void)over_bound_retry.call("getMe");
+    assert(false && "server retry delays above the configured bound must not be retried early");
+  } catch (const llcpp::Api::Error& error) {
+    assert(error.retry_after() == 99);
+    assert(error.http_status() == 429);
+  }
+  assert(over_bound_attempts == 1);
+  try {
+    auto invalid_retry_config = retry_config;
+    invalid_retry_config.api_retry_attempts = 4;
+    llcpp::Api invalid_api(invalid_retry_config);
+    (void)invalid_api;
+    assert(false && "unbounded retry attempts must be rejected");
+  } catch (const std::invalid_argument&) {}
 }
 
 void test_polling_offset_validation_and_config() {
@@ -146,6 +206,8 @@ void test_polling_offset_validation_and_config() {
                    "polling_timeout_seconds = 25\n"
                    "retry_base_seconds = 2\n"
                    "api_rate_limit_per_second = 0\n"
+                   "api_retry_attempts = 2\n"
+                   "api_retry_max_delay_seconds = 12\n"
                    "polling_clear_webhook = true\n"
                 << "polling_offset_path = \"" << offset_path.string() << "\"\n";
   }
@@ -156,7 +218,17 @@ void test_polling_offset_validation_and_config() {
   assert(config.polling_timeout_seconds == 25);
   assert(config.retry_base_seconds == 2);
   assert(config.api_rate_limit_per_second == 0);
+  assert(config.api_retry_attempts == 2);
+  assert(config.api_retry_max_delay_seconds == 12);
   assert(config.polling_clear_webhook);
+  const auto invalid_retry_config_path = root / "invalid-retry.toml";
+  { std::ofstream invalid(invalid_retry_config_path); invalid << "api_retry_attempts = 4\n"; }
+  try {
+    (void)llcpp::load_config(invalid_retry_config_path.string());
+    assert(false && "retry settings above their bound must be rejected");
+  } catch (const std::runtime_error& error) {
+    assert(std::string(error.what()).find("API retry attempts") != std::string::npos);
+  }
   { std::ofstream bad(offset_path, std::ios::binary); bad << "not-an-offset"; }
   llcpp::Runtime runtime(config);
   std::string error;
