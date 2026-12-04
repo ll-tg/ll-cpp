@@ -17,6 +17,10 @@ sudo cmake --install build
 
 The `ll-cpp` launcher accepts a complete native C++ entrypoint or a shortest-syntax route source. For native C++, include `<llcpp.hpp>`, construct `llcpp::Bot`, and register routes with `route`, `command`, `text`, or `event`. For a route source, the launcher compiles a temporary C++ registration unit; it never writes generated source into the repository.
 
+### Using ll-cpp from a CMake application
+
+After installing ll-cpp, a C++ application can use `find_package(lazygram CONFIG REQUIRED)` and link the exported `llcpp::llcpp` target. The package config resolves ll-cpp's transitive Threads and OpenSSL dependencies; applications can add other native dependencies using their own CMake imported targets. For example, [`examples/cmake-consumer/`](examples/cmake-consumer/) links `OpenSSL::Crypto` and calls OpenSSL directly alongside the llcpp API. This uses ordinary C++ compilation/linking; it does not install arbitrary packages automatically.
+
 ```sh
 build/ll-cpp examples/shortest-syntax.cpp --validate
 build/ll-cpp examples/example_bot.cpp --token "$TELEGRAM_BOT_TOKEN" --mode polling
@@ -79,7 +83,7 @@ The C++ port intentionally rejects lazygram native language blocks and their lan
 /buy lua:purchase
 ```
 
-They fail with `native @language blocks are not supported by the C++ runner` or `foreign-language references are not supported by the C++ runner`. Lua policy files, Go/Rust runners, and lazygram's language-process isolation are not part of the C++-only product. The native policy hook is not a Lua-policy engine: transform/route hooks, principal/capability ACL integration, shared cluster quotas, and the reference outbound request-rate controls are still absent. Other verified differences remain: the C++ durable queue is single-process rather than cluster-coordinated; the host-supplied `Storage` interface is only get/put and is not wired into `Runtime`; and the C++ configuration/runtime does not implement lazygram's cluster leases/shared queues, polling offset/limit settings, or TLS certificate auto-reload. See the CONFORMANCE-MATRIX.md for the scoped comparison. These omissions are not covered by the language-block exclusion and mean the ports are not fully equivalent.
+They fail with `native @language blocks are not supported by the C++ runner` or `foreign-language references are not supported by the C++ runner`. Lua policy files, Go/Rust runners, and lazygram's language-process isolation are not part of the C++-only product. The native policy hook is not a Lua-policy engine: transform/route hooks, principal/capability ACL integration, shared cluster quotas, and the reference outbound request-rate controls are still absent. Other verified differences remain: the C++ durable queue is single-process rather than cluster-coordinated; injected `Storage` exposes get/put/erase/close and has runtime ownership/lifecycle integration, but does not back queue or application persistence; and the C++ configuration/runtime does not implement lazygram's cluster leases/shared queues, polling offset/limit settings, or TLS certificate auto-reload. See the CONFORMANCE-MATRIX.md for the scoped comparison. These omissions are not covered by the language-block exclusion and mean the ports are not fully equivalent.
 
 ## Tests and audits
 
